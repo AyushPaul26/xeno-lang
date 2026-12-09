@@ -1,0 +1,772 @@
+// XL benchmark kernel suite - the 50 kernels of FUNCTIONS_50.md.
+// Every kernel is @export so the manifest drives the benchmark driver.
+
+const N: usize = 32768
+const ROWS: usize = 256
+const COLS: usize = 128
+const HEADS: usize = 4
+const HDIM: usize = 64
+const SEQ: usize = 128
+const BLOCKS: usize = N / COLS
+
+// ---------------------------------------------------------------- helpers
+
+// bf16 round-to-nearest-even of an f32 bit pattern; NaN stays NaN.
+fn bf16_rne(x: f32) -> u32 {
+  let u: u32 = bits_f32(x)
+  let r: u32 = (u + 0x7FFF + ((u >> 16) & 1)) >> 16
+  if ((u & 0x7F800000) == 0x7F800000) && ((u & 0x007FFFFF) != 0) {
+    r = r | 0x0040
+  }
+  return r
+}
+
+// splitmix64 constants as hi/lo 32-bit halves: hex literals containing an 'e'
+// digit would be emitted with a float suffix by xlc.
+fn sm64_gamma() -> u64 { return (u64(2654435769) << 32) | u64(2135587861) }
+fn sm64_mul1() -> u64 { return (u64(3210233709) << 32) | u64(484763065) }
+fn sm64_mul2() -> u64 { return (u64(2496678331) << 32) | u64(321982955) }
+
+// Monotone u32 key of a float, inverted so an ascending stable sort yields
+// descending p with ties in ascending index order.
+fn desc_key(x: f32) -> u32 {
+  let u: u32 = bits_f32(x)
+  let k: u32 = (u >> 31) != 0 ? ~u : (u | 0x80000000)
+  return ~k
+}
+
+// Insert (v, ix) into a descending top-8 list; ties keep the lower index first.
+fn top8_insert(bv: f32[8], bi: i32[8], v: f32, ix: i32) -> void {
+  if !(v > bv[7]) { return }
+  let pos: usize = 0
+  while pos < 8 && bv[pos] >= v { pos += 1 }
+  for jj in 0..(7 - pos) {
+    let j: usize = 7 - jj
+    bv[j] = bv[j - 1]
+    bi[j] = bi[j - 1]
+  }
+  bv[pos] = v
+  bi[pos] = ix
+}
+
+@export
+fn rope_f32(q: f32[HEADS][SEQ][HDIM], k: f32[HEADS][SEQ][HDIM]) -> void {
+  let freq: f32[32]
+  for d in 0..32 { freq[d] = pow(10000.0, -2.0 * f32(d) / 64.0) }
+  for h in 0..HEADS {
+    for pos in 0..SEQ {
+      for d in 0..32 {
+        let ang: f32 = f32(pos) * freq[d]
+        let cs: f32 = cos(ang)
+        let sn: f32 = sin(ang)
+        let qx: f32 = q[h, pos, d]
+        let qy: f32 = q[h, pos, d + 32]
+        q[h, pos, d] = qx * cs - qy * sn
+        q[h, pos, d + 32] = qx * sn + qy * cs
+        let kx: f32 = k[h, pos, d]
+        let ky: f32 = k[h, pos, d + 32]
+        k[h, pos, d] = kx * cs - ky * sn
+        k[h, pos, d + 32] = kx * sn + ky * cs
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------ elementwise
+
+@export
+fn relu_f32(out: f32[N], in: f32[N]) -> void {
+  for i in 0..N {
+    out[i] = in[i] > 0.0 ? in[i] : 0.0
+  }
+}
+
+@export
+fn gelu_f32(out: f32[N], in: f32[N]) -> void {
+  for i in 0..N {
+    let x: f32 = in[i]
+    let u: f32 = 0.7978845608 * (x + 0.044715 * x * x * x)
+    out[i] = 0.5 * x * (1.0 + tanh_fast(u))
+  }
+}
+
+@export
+fn sigmoid_f32(out: f32[N], in: f32[N]) -> void {
+  for i in 0..N {
+    out[i] = 1.0 / (1.0 + exp_fast(-in[i]))
+  }
+}
+
+@export
+fn tanh_f32(out: f32[N], in: f32[N]) -> void {
+  for i in 0..N {
+    out[i] = tanh_fast(in[i])
+  }
+}
+
+@export
+fn silu_f32(out: f32[N], in: f32[N]) -> void {
+  for i in 0..N {
+    out[i] = in[i] / (1.0 + exp_fast(-in[i]))
+  }
+}
+
+@export
+fn axpy_f32(y: f32[N], x: f32[N], a: f32) -> void {
+  for i in 0..N {
+    y[i] = a * x[i] + y[i]
+  }
+}
+
+@export
+fn residual_add_f32(out: f32[N], a: f32[N], b: f32[N]) -> void {
+  for i in 0..N {
+    out[i] = a[i] + b[i]
+  }
+}
+
+@export
+fn gelu_backward_f32(dx: f32[N], dy: f32[N], x: f32[N]) -> void {
+  for i in 0..N {
+    let xi: f32 = x[i]
+    let u: f32 = 0.7978845608 * (xi + 0.044715 * xi * xi * xi)
+    let t: f32 = tanh_fast(u)
+    dx[i] = dy[i] * (0.5 * (1.0 + t) + 0.5 * xi * (1.0 - t * t) * 0.7978845608 * (1.0 + 3.0 * 0.044715 * xi * xi))
+  }
+}
+
+// ----------------------------------------------------------- normalization
+
+@export
+fn layernorm_f32(out: f32[ROWS][COLS], in: f32[ROWS][COLS], gamma: f32[COLS], beta: f32[COLS]) -> void {
+  for r in 0..ROWS {
+    let mu: f32 = 0.0
+    for c in 0..COLS { mu += in[r, c] }
+    mu /= f32(COLS)
+    let var: f32 = 0.0
+    for c in 0..COLS {
+      let d: f32 = in[r, c] - mu
+      var += d * d
+    }
+    var /= f32(COLS)
+    let rs: f32 = sqrt(var + 1e-5)
+    for c in 0..COLS {
+      out[r, c] = (in[r, c] - mu) / rs * gamma[c] + beta[c]
+    }
+  }
+}
+
+@export
+fn rmsnorm_f32(out: f32[ROWS][COLS], in: f32[ROWS][COLS], gamma: f32[COLS]) -> void {
+  for r in 0..ROWS {
+    let s: f32 = 0.0
+    for c in 0..COLS { s += in[r, c] * in[r, c] }
+    let rs: f32 = sqrt(s / f32(COLS) + 1e-6)
+    for c in 0..COLS {
+      out[r, c] = in[r, c] / rs * gamma[c]
+    }
+  }
+}
+
+@export
+fn groupnorm_f32(out: f32[8][16][16][16], in: f32[8][16][16][16], gamma: f32[16], beta: f32[16]) -> void {
+  for n in 0..8 {
+    for g in 0..4 {
+      let mu: f32 = 0.0
+      for c in 0..4 {
+        for h in 0..16 {
+          for w in 0..16 {
+            mu += in[n, g * 4 + c, h, w]
+          }
+        }
+      }
+      mu /= 1024.0
+      let var: f32 = 0.0
+      for c in 0..4 {
+        for h in 0..16 {
+          for w in 0..16 {
+            let d: f32 = in[n, g * 4 + c, h, w] - mu
+            var += d * d
+          }
+        }
+      }
+      var /= 1024.0
+      let rs: f32 = sqrt(var + 1e-5)
+      for c in 0..4 {
+        let ch: usize = g * 4 + c
+        for h in 0..16 {
+          for w in 0..16 {
+            out[n, ch, h, w] = (in[n, ch, h, w] - mu) / rs * gamma[ch] + beta[ch]
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- softmax
+
+@export
+fn softmax_f32(out: f32[ROWS][COLS], in: f32[ROWS][COLS]) -> void {
+  for r in 0..ROWS {
+    let m: f32 = in[r, 0]
+    for c in 1..COLS { if in[r, c] > m { m = in[r, c] } }
+    let s: f32 = 0.0
+    for c in 0..COLS {
+      let e: f32 = exp_fast(in[r, c] - m)
+      out[r, c] = e
+      s += e
+    }
+    for c in 0..COLS { out[r, c] /= s }
+  }
+}
+
+@export
+fn logsumexp_f32(out: f32[ROWS], in: f32[ROWS][COLS]) -> void {
+  for r in 0..ROWS {
+    let m: f32 = in[r, 0]
+    for c in 1..COLS { if in[r, c] > m { m = in[r, c] } }
+    let s: f32 = 0.0
+    for c in 0..COLS { s += exp_fast(in[r, c] - m) }
+    out[r] = m + log(s)
+  }
+}
+
+@export
+fn online_softmax_f32(out: f32[64][512], in: f32[64][512]) -> void {
+  for r in 0..64 {
+    let m: f32 = -3.4028235e38
+    let s: f32 = 0.0
+    for c in 0..512 {
+      let x: f32 = in[r, c]
+      let mn: f32 = max(m, x)
+      s = s * exp_fast(m - mn) + exp_fast(x - mn)
+      m = mn
+    }
+    for c in 0..512 { out[r, c] = exp_fast(in[r, c] - m) / s }
+  }
+}
+
+@export
+fn softmax_backward_f32(dx: f32[ROWS][COLS], y: f32[ROWS][COLS], dy: f32[ROWS][COLS]) -> void {
+  for r in 0..ROWS {
+    let d: f32 = 0.0
+    for c in 0..COLS { d += y[r, c] * dy[r, c] }
+    for c in 0..COLS { dx[r, c] = y[r, c] * (dy[r, c] - d) }
+  }
+}
+
+// -------------------------------------------------------------- reductions
+
+@export
+fn reduce_sum_f32(in: f32[N]) -> f32 {
+  let s: f32 = 0.0
+  for i in 0..N { s += in[i] }
+  return s
+}
+
+@export
+fn reduce_max_f32(in: f32[N]) -> f32 {
+  let m: f32 = -3.4028235e38
+  for i in 0..N { if in[i] > m { m = in[i] } }
+  return m
+}
+
+@export
+fn reduce_mean_f32(in: f32[N]) -> f32 {
+  let s: f32 = 0.0
+  for i in 0..N { s += in[i] }
+  return s / f32(N)
+}
+
+@export
+fn reduce_var_f32(in: f32[N]) -> f32 {
+  let mu: f32 = 0.0
+  for i in 0..N { mu += in[i] }
+  mu /= f32(N)
+  let v: f32 = 0.0
+  for i in 0..N {
+    let d: f32 = in[i] - mu
+    v += d * d
+  }
+  return v / f32(N)
+}
+
+@export
+fn dot_f32(a: f32[N], b: f32[N]) -> f32 {
+  let s: f32 = 0.0
+  for i in 0..N { s += a[i] * b[i] }
+  return s
+}
+
+// ------------------------------------------------------------ GEMV / GEMM
+
+@export
+fn gemv_f32(y: f32[ROWS], A: f32[ROWS][ROWS], x: f32[ROWS]) -> void {
+  for i in 0..ROWS {
+    let acc: f32 = 0.0
+    for k in 0..ROWS { acc += A[i, k] * x[k] }
+    y[i] = acc
+  }
+}
+
+@export
+fn gemm_f32(C: f32[COLS][COLS], A: f32[COLS][COLS], B: f32[COLS][COLS]) -> void {
+  for i in 0..COLS {
+    let acc: f32[COLS]
+    for k in 0..COLS {
+      let aik: f32 = A[i, k]
+      for j in 0..COLS { acc[j] += aik * B[k, j] }
+    }
+    for j in 0..COLS { C[i, j] = acc[j] }
+  }
+}
+
+@export
+fn gemm_bias_relu_f32(C: f32[COLS][COLS], A: f32[COLS][COLS], B: f32[COLS][COLS], bias: f32[COLS]) -> void {
+  for i in 0..COLS {
+    let acc: f32[COLS]
+    for k in 0..COLS {
+      let aik: f32 = A[i, k]
+      for j in 0..COLS { acc[j] += aik * B[k, j] }
+    }
+    for j in 0..COLS { C[i, j] = max(0.0, acc[j] + bias[j]) }
+  }
+}
+
+// --------------------------------------------------------------- attention
+
+@export
+fn qk_dot_f32(S: f32[HEADS][SEQ][SEQ], Q: f32[HEADS][SEQ][HDIM], K: f32[HEADS][SEQ][HDIM]) -> void {
+  for h in 0..HEADS {
+    for i in 0..SEQ {
+      for j in 0..SEQ {
+        let acc: f32 = 0.0
+        for d in 0..HDIM { acc += Q[h, i, d] * K[h, j, d] }
+        S[h, i, j] = acc * 0.125
+      }
+    }
+  }
+}
+
+@export
+fn attention_f32(O: f32[HEADS][SEQ][HDIM], Q: f32[HEADS][SEQ][HDIM], K: f32[HEADS][SEQ][HDIM], V: f32[HEADS][SEQ][HDIM]) -> void {
+  let s: f32[SEQ]
+  let o: f32[HDIM]
+  for h in 0..HEADS {
+    for i in 0..SEQ {
+      for j in 0..SEQ {
+        if j <= i {
+          let acc: f32 = 0.0
+          for d in 0..HDIM { acc += Q[h, i, d] * K[h, j, d] }
+          s[j] = acc * 0.125
+        } else {
+          s[j] = -1e30
+        }
+      }
+      let mx: f32 = s[0]
+      for j in 1..SEQ { if s[j] > mx { mx = s[j] } }
+      let sum: f32 = 0.0
+      for j in 0..SEQ {
+        s[j] = exp_fast(s[j] - mx)
+        sum += s[j]
+      }
+      for d in 0..HDIM { o[d] = 0.0 }
+      for j in 0..SEQ {
+        let pj: f32 = s[j]
+        for d in 0..HDIM { o[d] += pj * V[h, j, d] }
+      }
+      for d in 0..HDIM { O[h, i, d] = o[d] / sum }
+    }
+  }
+}
+
+@export
+fn flash_attention_f32(O: f32[HEADS][SEQ][HDIM], Q: f32[HEADS][SEQ][HDIM], K: f32[HEADS][SEQ][HDIM], V: f32[HEADS][SEQ][HDIM]) -> void {
+  for h in 0..HEADS {
+    for i0 in 0..4 {
+      for ii in 0..32 {
+        let i: usize = i0 * 32 + ii
+        let m: f32 = -3.4028235e38
+        let l: f32 = 0.0
+        let acc: f32[HDIM]
+        for j0 in 0..4 {
+          if j0 * 32 > i { break }
+          let s: f32[32]
+          for jj in 0..32 {
+            let j: usize = j0 * 32 + jj
+            if j <= i {
+              let sc: f32 = 0.0
+              for d in 0..HDIM { sc += Q[h, i, d] * K[h, j, d] }
+              s[jj] = sc * 0.125
+            } else {
+              s[jj] = -1e30
+            }
+          }
+          let bm: f32 = s[0]
+          for jj in 1..32 { if s[jj] > bm { bm = s[jj] } }
+          let mn: f32 = max(m, bm)
+          let corr: f32 = exp_fast(m - mn)
+          l = l * corr
+          for d in 0..HDIM { acc[d] *= corr }
+          for jj in 0..32 {
+            let pv: f32 = exp_fast(s[jj] - mn)
+            l += pv
+            for d in 0..HDIM { acc[d] += pv * V[h, j0 * 32 + jj, d] }
+          }
+          m = mn
+        }
+        for d in 0..HDIM { O[h, i, d] = acc[d] / l }
+      }
+    }
+  }
+}
+
+@export
+fn kv_gather_f32(ok: f32[2][SEQ][HDIM], ov: f32[2][SEQ][HDIM], kc: f32[2][ROWS][HDIM], vc: f32[2][ROWS][HDIM], idx: i32[SEQ]) -> void {
+  for t in 0..SEQ {
+    for h in 0..2 {
+      for d in 0..HDIM {
+        ok[h, t, d] = kc[h, idx[t], d]
+        ov[h, t, d] = vc[h, idx[t], d]
+      }
+    }
+  }
+}
+
+@export
+fn kv_evict_f32(kc: f32[2][ROWS][HDIM], vc: f32[2][ROWS][HDIM], keep: i32[ROWS]) -> i32 {
+  let w: usize = 0
+  for t in 0..ROWS {
+    if keep[t] != 0 {
+      for h in 0..2 {
+        for d in 0..HDIM {
+          kc[h, w, d] = kc[h, t, d]
+          vc[h, w, d] = vc[h, t, d]
+        }
+      }
+      w += 1
+    }
+  }
+  return i32(w)
+}
+
+// ------------------------------------------------------------ quantization
+
+@export
+fn int8_pack_f32(q: i8[N], scale: f32[BLOCKS], x: f32[N]) -> void {
+  for blk in 0..BLOCKS {
+    let mx: f32 = 0.0
+    for i in 0..COLS {
+      let av: f32 = fabs(x[blk * COLS + i])
+      if av > mx { mx = av }
+    }
+    let s: f32 = mx / 127.0
+    scale[blk] = s
+    if s == 0.0 {
+      for i in 0..COLS { q[blk * COLS + i] = 0 }
+    } else {
+      for i in 0..COLS {
+        let v: i32 = clamp(i32(round(x[blk * COLS + i] / s)), -127, 127)
+        q[blk * COLS + i] = i8(v)
+      }
+    }
+  }
+}
+
+@export
+fn int8_dequant_f32(x: f32[N], q: i8[N], scale: f32[BLOCKS]) -> void {
+  for blk in 0..BLOCKS {
+    let s: f32 = scale[blk]
+    for i in 0..COLS { x[blk * COLS + i] = f32(q[blk * COLS + i]) * s }
+  }
+}
+
+@export
+fn bf16_pack_f32(out: u16[N], in: f32[N]) -> void {
+  for i in 0..N { out[i] = u16(bf16_rne(in[i])) }
+}
+
+@export
+fn bf16_unpack_f32(out: f32[N], in: u16[N]) -> void {
+  for i in 0..N { out[i] = from_bits_f32(u32(in[i]) << 16) }
+}
+
+@export
+fn int8_dot_i32(out: i32[1024], a: i8[1024][COLS], b: i8[COLS]) -> void {
+  for i in 0..1024 {
+    let acc: i32 = 0
+    for k in 0..COLS { acc += i32(a[i, k]) * i32(b[k]) }
+    out[i] = acc
+  }
+}
+
+// --------------------------------------------------------------- sampling
+
+@export
+fn argmax_f32(in: f32[N]) -> i32 {
+  let best: usize = 0
+  for i in 1..N { if in[i] > in[best] { best = i } }
+  return i32(best)
+}
+
+@export
+fn top_k_f32(idx: i32[8], val: f32[8], in: f32[N]) -> void {
+  for j in 0..8 {
+    val[j] = -3.4028235e38
+    idx[j] = 0
+  }
+  for i in 0..N { top8_insert(val, idx, in[i], i32(i)) }
+}
+
+@export
+fn top_p_f32(idx: i32[N], prob: f32[N], p: f32[N], mass: f32) -> i32 {
+  let tmp: i32[N]
+  for i in 0..N { idx[i] = i32(i) }
+  for pass in 0..4 {
+    let shift: usize = pass * 8
+    let cnt: u32[256]
+    for pos in 0..N {
+      let e: i32 = idx[pos]
+      let b: usize = usize((desc_key(p[e]) >> shift) & 255)
+      cnt[b] += 1
+    }
+    let sum: u32 = 0
+    for b in 0..256 {
+      let c0: u32 = cnt[b]
+      cnt[b] = sum
+      sum += c0
+    }
+    for pos in 0..N {
+      let e: i32 = idx[pos]
+      let b: usize = usize((desc_key(p[e]) >> shift) & 255)
+      tmp[cnt[b]] = e
+      cnt[b] += 1
+    }
+    for pos in 0..N { idx[pos] = tmp[pos] }
+  }
+  let cum: f32 = 0.0
+  let nkeep: usize = 0
+  for pos in 0..N {
+    let e: i32 = idx[pos]
+    prob[nkeep] = p[e]
+    idx[nkeep] = e
+    cum += p[e]
+    nkeep += 1
+    if cum >= mass { break }
+  }
+  let total: f32 = 0.0
+  for i in 0..nkeep { total += prob[i] }
+  if total > 0.0 {
+    for i in 0..nkeep { prob[i] /= total }
+  }
+  for i in nkeep..N { prob[i] = 0.0; idx[i] = 0 }
+  return i32(nkeep)
+}
+
+@export
+fn multinomial_f32(p: f32[N], state: u64[1]) -> i32 {
+  let z: u64 = state[0] + sm64_gamma()
+  state[0] = z
+  z = (z ^ (z >> 30)) * sm64_mul1()
+  z = (z ^ (z >> 27)) * sm64_mul2()
+  z = z ^ (z >> 31)
+  let u: f32 = f32(z >> 40) * (1.0 / 16777216.0)
+  let c: f32 = 0.0
+  for i in 0..N {
+    c += p[i]
+    if u < c { return i32(i) }
+  }
+  return 32767
+}
+
+// ------------------------------------------------------------- loss / optim
+
+@export
+fn cross_entropy_f32(logits: f32[ROWS][COLS], target: i32[ROWS]) -> f32 {
+  let loss: f32 = 0.0
+  for r in 0..ROWS {
+    let m: f32 = logits[r, 0]
+    for c in 1..COLS { if logits[r, c] > m { m = logits[r, c] } }
+    let s: f32 = 0.0
+    for c in 0..COLS { s += exp_fast(logits[r, c] - m) }
+    loss += m + log(s) - logits[r, target[r]]
+  }
+  return loss / f32(ROWS)
+}
+
+@export
+fn mse_f32(a: f32[N], b: f32[N]) -> f32 {
+  let s: f32 = 0.0
+  for i in 0..N {
+    let d: f32 = a[i] - b[i]
+    s += d * d
+  }
+  return s / f32(N)
+}
+
+@export
+fn sgd_step_f32(param: f32[N], grad: f32[N], lr: f32) -> void {
+  for i in 0..N { param[i] -= lr * grad[i] }
+}
+
+@export
+fn adamw_step_f32(param: f32[N], grad: f32[N], m: f32[N], v: f32[N], lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, t: i32) -> void {
+  let b1c: f32 = 1.0 - pow(beta1, t)
+  let b2c: f32 = 1.0 - pow(beta2, t)
+  for i in 0..N {
+    let g: f32 = grad[i]
+    let mi: f32 = beta1 * m[i] + (1.0 - beta1) * g
+    let vi: f32 = beta2 * v[i] + (1.0 - beta2) * g * g
+    m[i] = mi
+    v[i] = vi
+    let mh: f32 = mi / b1c
+    let vh: f32 = vi / b2c
+    param[i] -= lr * (mh / (sqrt(vh) + eps) + wd * param[i])
+  }
+}
+
+// -------------------------------------------------------- tensor utilities
+
+@export
+fn transpose_f32(out: f32[COLS][ROWS], in: f32[ROWS][COLS]) -> void {
+  for r0 in 0..(ROWS / 32) {
+    for c0 in 0..(COLS / 32) {
+      for c in 0..32 {
+        for r in 0..32 {
+          out[c0 * 32 + c, r0 * 32 + r] = in[r0 * 32 + r, c0 * 32 + c]
+        }
+      }
+    }
+  }
+}
+
+@export
+fn layernorm_backward_f32(dx: f32[ROWS][COLS], dgamma: f32[COLS], dbeta: f32[COLS], x: f32[ROWS][COLS], dy: f32[ROWS][COLS], gamma: f32[COLS]) -> void {
+  for c in 0..COLS {
+    dgamma[c] = 0.0
+    dbeta[c] = 0.0
+  }
+  for r in 0..ROWS {
+    let mu: f32 = 0.0
+    for c in 0..COLS { mu += x[r, c] }
+    mu /= f32(COLS)
+    let var: f32 = 0.0
+    for c in 0..COLS {
+      let d: f32 = x[r, c] - mu
+      var += d * d
+    }
+    var /= f32(COLS)
+    let rs: f32 = sqrt(var + 1e-5)
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    for c in 0..COLS {
+      let xh: f32 = (x[r, c] - mu) / rs
+      s1 += dy[r, c] * gamma[c]
+      s2 += dy[r, c] * gamma[c] * xh
+    }
+    for c in 0..COLS {
+      let xh: f32 = (x[r, c] - mu) / rs
+      dx[r, c] = gamma[c] * (dy[r, c] - (s1 + xh * s2) / f32(COLS)) / rs
+      dgamma[c] += dy[r, c] * xh
+      dbeta[c] += dy[r, c]
+    }
+  }
+}
+
+@export
+fn embedding_gather_f32(out: f32[SEQ][HDIM], table: f32[1024][HDIM], tokens: i32[SEQ]) -> void {
+  for t in 0..SEQ {
+    for d in 0..HDIM {
+      out[t, d] = table[tokens[t], d]
+    }
+  }
+}
+
+// ---------------------------------------------------------- XENO-specific
+
+@export
+fn pareto_exp_f32(out: f32[N], in: f32[N]) -> void {
+  for i in 0..N {
+    let x: f32 = in[i]
+    out[i] = x < 0.0 ? exp_fast(x) : 1.0 / ((1.0 + 0.5 * x) * (1.0 + 0.5 * x))
+  }
+}
+
+@export
+fn sinkhorn_4x4_f32(out: f32[1024][4][4], in: f32[1024][4][4]) -> void {
+  for mi in 0..1024 {
+    let t: f32[16]
+    for r in 0..4 {
+      for c in 0..4 {
+        t[r * 4 + c] = in[mi, r, c]
+      }
+    }
+    for it in 0..8 {
+      for r in 0..4 {
+        let s: f32 = 0.0
+        for c in 0..4 { s += t[r * 4 + c] }
+        for c in 0..4 { t[r * 4 + c] /= s }
+      }
+      for c in 0..4 {
+        let s: f32 = 0.0
+        for r in 0..4 { s += t[r * 4 + c] }
+        for r in 0..4 { t[r * 4 + c] /= s }
+      }
+    }
+    for r in 0..4 {
+      for c in 0..4 {
+        out[mi, r, c] = t[r * 4 + c]
+      }
+    }
+  }
+}
+
+@export
+fn xeno_bf16_pack_unpack_f32(out: f32[N], in: f32[N]) -> void {
+  for i0 in 0..(N / 2) {
+    let i: usize = i0 * 2
+    let lo: u32 = bf16_rne(in[i])
+    let hi: u32 = bf16_rne(in[i + 1])
+    out[i] = from_bits_f32(lo << 16)
+    out[i + 1] = from_bits_f32(hi << 16)
+  }
+}
+
+@export
+fn xpv4_topk_f32(idx: i32[8], score: f32[8], db: f32[1024][HDIM], query: f32[HDIM]) -> void {
+  for j in 0..8 {
+    score[j] = -3.4028235e38
+    idx[j] = 0
+  }
+  for r in 0..1024 {
+    let s: f32 = 0.0
+    for d in 0..HDIM { s += db[r, d] * query[d] }
+    top8_insert(score, idx, s, i32(r))
+  }
+}
+
+@export
+fn histogram_softmax_f32(out: f32[ROWS], in: f32[N]) -> void {
+  let lo: f32 = in[0]
+  let hi: f32 = in[0]
+  for i in 1..N {
+    lo = min(lo, in[i])
+    hi = max(hi, in[i])
+  }
+  let range: f32 = hi - lo + 1e-12
+  let hist: u32[256]
+  for i in 0..N {
+    let b: i32 = i32((in[i] - lo) * 256.0 / range)
+    hist[usize(clamp(b, 0, 255))] += 1
+  }
+  let m: f32 = 0.0
+  for j in 0..256 { if f32(hist[j]) > m { m = f32(hist[j]) } }
+  let e: f32[256]
+  let s: f32 = 0.0
+  for j in 0..256 {
+    e[j] = exp_fast(f32(hist[j]) - m)
+    s += e[j]
+  }
+  for j in 0..256 { out[j] = e[j] / s }
+}

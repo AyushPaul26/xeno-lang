@@ -1,0 +1,717 @@
+/* cref.c -- plain scalar C11 reference implementations of the 50 XL benchmark
+ * kernels. Each function keeps the argument order, argument names and return
+ * type of the FUNCTIONS_50 table. Pointer arguments are non-const because the
+ * generated driver declares them that way; input arrays are treated as
+ * read-only inside.
+ *
+ * No SIMD, asm, threads, BLAS or fast-math. libm calls named by the algorithm
+ * (expf, logf, tanhf, sqrtf, powf, roundf, cosf, sinf) are used directly.
+ */
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static uint32_t f32_bits(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+static float bits_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
+
+/* round-to-nearest-even float -> bf16, NaN preserved as a quiet NaN */
+static uint16_t f32_to_bf16(float x) {
+    uint32_t u = f32_bits(x);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0)
+        return (uint16_t)((u >> 16) | 0x0040u);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+/* keep the 8 largest (value,index) pairs sorted descending; ties keep the
+ * lower index because a later equal value never displaces an earlier one. */
+static void top8_insert(int *idx, float *val, float v, int i) {
+    if (!(v > val[7])) return;
+    int j = 7;
+    while (j > 0 && val[j - 1] < v) {
+        val[j] = val[j - 1];
+        idx[j] = idx[j - 1];
+        j--;
+    }
+    val[j] = v;
+    idx[j] = i;
+}
+
+/* ------------------------------------------------------------------ */
+/* 1-8  elementwise                                                    */
+/* ------------------------------------------------------------------ */
+
+void cref_relu_f32(float *out, float *in) {
+    for (int i = 0; i < 32768; i++) out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+}
+
+void cref_gelu_f32(float *out, float *in) {
+    for (int i = 0; i < 32768; i++) {
+        float x = in[i];
+        float u = 0.7978845608f * (x + 0.044715f * x * x * x);
+        out[i] = 0.5f * x * (1.0f + tanhf(u));
+    }
+}
+
+void cref_sigmoid_f32(float *out, float *in) {
+    for (int i = 0; i < 32768; i++) out[i] = 1.0f / (1.0f + expf(-in[i]));
+}
+
+void cref_tanh_f32(float *out, float *in) {
+    for (int i = 0; i < 32768; i++) out[i] = tanhf(in[i]);
+}
+
+void cref_silu_f32(float *out, float *in) {
+    for (int i = 0; i < 32768; i++) out[i] = in[i] / (1.0f + expf(-in[i]));
+}
+
+void cref_axpy_f32(float *y, float *x, float a) {
+    for (int i = 0; i < 32768; i++) y[i] = a * x[i] + y[i];
+}
+
+void cref_residual_add_f32(float *out, float *a, float *b) {
+    for (int i = 0; i < 32768; i++) out[i] = a[i] + b[i];
+}
+
+void cref_gelu_backward_f32(float *dx, float *dy, float *x) {
+    for (int i = 0; i < 32768; i++) {
+        float xi = x[i];
+        float u = 0.7978845608f * (xi + 0.044715f * xi * xi * xi);
+        float t = tanhf(u);
+        dx[i] = dy[i] * (0.5f * (1.0f + t) +
+                         0.5f * xi * (1.0f - t * t) * 0.7978845608f *
+                             (1.0f + 3.0f * 0.044715f * xi * xi));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 9-11  normalization                                                 */
+/* ------------------------------------------------------------------ */
+
+void cref_layernorm_f32(float *out, float *in, float *gamma, float *beta) {
+    for (int r = 0; r < 256; r++) {
+        float *x = in + r * 128;
+        float *o = out + r * 128;
+        float sum = 0.0f;
+        for (int c = 0; c < 128; c++) sum += x[c];
+        float mu = sum / 128.0f;
+        float vs = 0.0f;
+        for (int c = 0; c < 128; c++) {
+            float d = x[c] - mu;
+            vs += d * d;
+        }
+        float inv = 1.0f / sqrtf(vs / 128.0f + 1e-5f);
+        for (int c = 0; c < 128; c++) o[c] = (x[c] - mu) * inv * gamma[c] + beta[c];
+    }
+}
+
+void cref_rmsnorm_f32(float *out, float *in, float *gamma) {
+    for (int r = 0; r < 256; r++) {
+        float *x = in + r * 128;
+        float *o = out + r * 128;
+        float ss = 0.0f;
+        for (int c = 0; c < 128; c++) ss += x[c] * x[c];
+        float inv = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
+        for (int c = 0; c < 128; c++) o[c] = x[c] * inv * gamma[c];
+    }
+}
+
+void cref_groupnorm_f32(float *out, float *in, float *gamma, float *beta) {
+    for (int s = 0; s < 8; s++) {
+        for (int g = 0; g < 4; g++) {
+            int c0 = g * 4;
+            float sum = 0.0f;
+            for (int c = c0; c < c0 + 4; c++)
+                for (int h = 0; h < 16; h++)
+                    for (int w = 0; w < 16; w++)
+                        sum += in[((s * 16 + c) * 16 + h) * 16 + w];
+            float mu = sum / 1024.0f;
+            float vs = 0.0f;
+            for (int c = c0; c < c0 + 4; c++)
+                for (int h = 0; h < 16; h++)
+                    for (int w = 0; w < 16; w++) {
+                        float d = in[((s * 16 + c) * 16 + h) * 16 + w] - mu;
+                        vs += d * d;
+                    }
+            float inv = 1.0f / sqrtf(vs / 1024.0f + 1e-5f);
+            for (int c = c0; c < c0 + 4; c++)
+                for (int h = 0; h < 16; h++)
+                    for (int w = 0; w < 16; w++) {
+                        int p = ((s * 16 + c) * 16 + h) * 16 + w;
+                        out[p] = (in[p] - mu) * inv * gamma[c] + beta[c];
+                    }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 12-15  softmax                                                      */
+/* ------------------------------------------------------------------ */
+
+void cref_softmax_f32(float *out, float *in) {
+    for (int r = 0; r < 256; r++) {
+        float *x = in + r * 128;
+        float *o = out + r * 128;
+        float m = -INFINITY;
+        for (int c = 0; c < 128; c++) if (x[c] > m) m = x[c];
+        float s = 0.0f;
+        for (int c = 0; c < 128; c++) {
+            float e = expf(x[c] - m);
+            o[c] = e;
+            s += e;
+        }
+        for (int c = 0; c < 128; c++) o[c] /= s;
+    }
+}
+
+void cref_logsumexp_f32(float *out, float *in) {
+    for (int r = 0; r < 256; r++) {
+        float *x = in + r * 128;
+        float m = -INFINITY;
+        for (int c = 0; c < 128; c++) if (x[c] > m) m = x[c];
+        float s = 0.0f;
+        for (int c = 0; c < 128; c++) s += expf(x[c] - m);
+        out[r] = m + logf(s);
+    }
+}
+
+void cref_online_softmax_f32(float *out, float *in) {
+    for (int r = 0; r < 64; r++) {
+        float *x = in + r * 512;
+        float *o = out + r * 512;
+        float m = -INFINITY;
+        float s = 0.0f;
+        for (int c = 0; c < 512; c++) {
+            float mn = m > x[c] ? m : x[c];
+            s = s * expf(m - mn) + expf(x[c] - mn);
+            m = mn;
+        }
+        for (int c = 0; c < 512; c++) o[c] = expf(x[c] - m) / s;
+    }
+}
+
+void cref_softmax_backward_f32(float *dx, float *y, float *dy) {
+    for (int r = 0; r < 256; r++) {
+        float *yr = y + r * 128;
+        float *dyr = dy + r * 128;
+        float *dxr = dx + r * 128;
+        float d = 0.0f;
+        for (int c = 0; c < 128; c++) d += yr[c] * dyr[c];
+        for (int c = 0; c < 128; c++) dxr[c] = yr[c] * (dyr[c] - d);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 16-20  reductions                                                   */
+/* ------------------------------------------------------------------ */
+
+float cref_reduce_sum_f32(float *in) {
+    float s = 0.0f;
+    for (int i = 0; i < 32768; i++) s += in[i];
+    return s;
+}
+
+float cref_reduce_max_f32(float *in) {
+    float m = -INFINITY;
+    for (int i = 0; i < 32768; i++) if (in[i] > m) m = in[i];
+    return m;
+}
+
+float cref_reduce_mean_f32(float *in) {
+    float s = 0.0f;
+    for (int i = 0; i < 32768; i++) s += in[i];
+    return s / 32768.0f;
+}
+
+float cref_reduce_var_f32(float *in) {
+    float s = 0.0f;
+    for (int i = 0; i < 32768; i++) s += in[i];
+    float mu = s / 32768.0f;
+    float v = 0.0f;
+    for (int i = 0; i < 32768; i++) {
+        float d = in[i] - mu;
+        v += d * d;
+    }
+    return v / 32768.0f;
+}
+
+float cref_dot_f32(float *a, float *b) {
+    float s = 0.0f;
+    for (int i = 0; i < 32768; i++) s += a[i] * b[i];
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* 21-23  GEMV / GEMM                                                  */
+/* ------------------------------------------------------------------ */
+
+void cref_gemv_f32(float *y, float *A, float *x) {
+    for (int i = 0; i < 256; i++) {
+        float acc = 0.0f;
+        for (int k = 0; k < 256; k++) acc += A[i * 256 + k] * x[k];
+        y[i] = acc;
+    }
+}
+
+void cref_gemm_f32(float *C, float *A, float *B) {
+    for (int i = 0; i < 128; i++)
+        for (int j = 0; j < 128; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < 128; k++) acc += A[i * 128 + k] * B[k * 128 + j];
+            C[i * 128 + j] = acc;
+        }
+}
+
+void cref_gemm_bias_relu_f32(float *C, float *A, float *B, float *bias) {
+    for (int i = 0; i < 128; i++)
+        for (int j = 0; j < 128; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < 128; k++) acc += A[i * 128 + k] * B[k * 128 + j];
+            acc += bias[j];
+            C[i * 128 + j] = acc > 0.0f ? acc : 0.0f;
+        }
+}
+
+/* ------------------------------------------------------------------ */
+/* 24-29  attention                                                    */
+/* ------------------------------------------------------------------ */
+
+void cref_rope_f32(float *q, float *k) {
+    for (int h = 0; h < 4; h++)
+        for (int pos = 0; pos < 128; pos++)
+            for (int d = 0; d < 32; d++) {
+                float ang = (float)pos * powf(10000.0f, -2.0f * (float)d / 64.0f);
+                float cs = cosf(ang);
+                float sn = sinf(ang);
+                int base = (h * 128 + pos) * 64;
+                float x = q[base + d];
+                float y = q[base + d + 32];
+                q[base + d] = x * cs - y * sn;
+                q[base + d + 32] = x * sn + y * cs;
+                x = k[base + d];
+                y = k[base + d + 32];
+                k[base + d] = x * cs - y * sn;
+                k[base + d + 32] = x * sn + y * cs;
+            }
+}
+
+void cref_qk_dot_f32(float *S, float *Q, float *K) {
+    for (int h = 0; h < 4; h++)
+        for (int i = 0; i < 128; i++)
+            for (int j = 0; j < 128; j++) {
+                float acc = 0.0f;
+                for (int d = 0; d < 64; d++)
+                    acc += Q[(h * 128 + i) * 64 + d] * K[(h * 128 + j) * 64 + d];
+                S[(h * 128 + i) * 128 + j] = acc * 0.125f;
+            }
+}
+
+void cref_attention_f32(float *O, float *Q, float *K, float *V) {
+    float row[128];
+    for (int h = 0; h < 4; h++)
+        for (int i = 0; i < 128; i++) {
+            for (int j = 0; j < 128; j++) {
+                float s;
+                if (j <= i) {
+                    float acc = 0.0f;
+                    for (int d = 0; d < 64; d++)
+                        acc += Q[(h * 128 + i) * 64 + d] * K[(h * 128 + j) * 64 + d];
+                    s = acc * 0.125f;
+                } else {
+                    s = -1e30f;
+                }
+                row[j] = s;
+            }
+            float m = -1e30f;
+            for (int j = 0; j < 128; j++) if (row[j] > m) m = row[j];
+            float sum = 0.0f;
+            for (int j = 0; j < 128; j++) {
+                float e = expf(row[j] - m);
+                row[j] = e;
+                sum += e;
+            }
+            for (int d = 0; d < 64; d++) {
+                float acc = 0.0f;
+                for (int j = 0; j < 128; j++) acc += row[j] * V[(h * 128 + j) * 64 + d];
+                O[(h * 128 + i) * 64 + d] = acc / sum;
+            }
+        }
+}
+
+void cref_flash_attention_f32(float *O, float *Q, float *K, float *V) {
+    for (int h = 0; h < 4; h++)
+        for (int qt = 0; qt < 128; qt += 32)
+            for (int i = qt; i < qt + 32; i++) {
+                float m = -INFINITY;
+                float l = 0.0f;
+                float acc[64];
+                for (int d = 0; d < 64; d++) acc[d] = 0.0f;
+                for (int kb = 0; kb < 128; kb += 32) {
+                    int jend = kb + 32;
+                    if (jend > i + 1) jend = i + 1;
+                    if (jend <= kb) continue;
+                    float bs[32];
+                    float bm = -INFINITY;
+                    for (int j = kb; j < jend; j++) {
+                        float s = 0.0f;
+                        for (int d = 0; d < 64; d++)
+                            s += Q[(h * 128 + i) * 64 + d] * K[(h * 128 + j) * 64 + d];
+                        s *= 0.125f;
+                        bs[j - kb] = s;
+                        if (s > bm) bm = s;
+                    }
+                    float mnew = m > bm ? m : bm;
+                    float corr = expf(m - mnew);
+                    l *= corr;
+                    for (int d = 0; d < 64; d++) acc[d] *= corr;
+                    for (int j = kb; j < jend; j++) {
+                        float e = expf(bs[j - kb] - mnew);
+                        l += e;
+                        for (int d = 0; d < 64; d++) acc[d] += e * V[(h * 128 + j) * 64 + d];
+                    }
+                    m = mnew;
+                }
+                float inv = 1.0f / l;
+                for (int d = 0; d < 64; d++) O[(h * 128 + i) * 64 + d] = acc[d] * inv;
+            }
+}
+
+void cref_kv_gather_f32(float *ok, float *ov, float *kc, float *vc, int *idx) {
+    for (int t = 0; t < 128; t++)
+        for (int h = 0; h < 2; h++)
+            for (int d = 0; d < 64; d++) {
+                ok[(h * 128 + t) * 64 + d] = kc[(h * 256 + idx[t]) * 64 + d];
+                ov[(h * 128 + t) * 64 + d] = vc[(h * 256 + idx[t]) * 64 + d];
+            }
+}
+
+int cref_kv_evict_f32(float *kc, float *vc, int *keep) {
+    int w = 0;
+    for (int t = 0; t < 256; t++) {
+        if (keep[t]) {
+            for (int h = 0; h < 2; h++)
+                for (int d = 0; d < 64; d++) {
+                    kc[(h * 256 + w) * 64 + d] = kc[(h * 256 + t) * 64 + d];
+                    vc[(h * 256 + w) * 64 + d] = vc[(h * 256 + t) * 64 + d];
+                }
+            w++;
+        }
+    }
+    return w;
+}
+
+/* ------------------------------------------------------------------ */
+/* 30-34  quantization                                                 */
+/* ------------------------------------------------------------------ */
+
+void cref_int8_pack_f32(int8_t *q, float *scale, float *x) {
+    for (int b = 0; b < 256; b++) {
+        float mx = 0.0f;
+        for (int i = 0; i < 128; i++) {
+            float v = x[b * 128 + i];
+            float a = v < 0.0f ? -v : v;
+            if (a > mx) mx = a;
+        }
+        float s = mx / 127.0f;
+        scale[b] = s;
+        if (s == 0.0f) {
+            for (int i = 0; i < 128; i++) q[b * 128 + i] = 0;
+        } else {
+            for (int i = 0; i < 128; i++) {
+                float v = roundf(x[b * 128 + i] / s);
+                if (v < -127.0f) v = -127.0f;
+                if (v > 127.0f) v = 127.0f;
+                q[b * 128 + i] = (int8_t)v;
+            }
+        }
+    }
+}
+
+void cref_int8_dequant_f32(float *x, int8_t *q, float *scale) {
+    for (int i = 0; i < 32768; i++) x[i] = (float)q[i] * scale[i >> 7];
+}
+
+void cref_bf16_pack_f32(uint16_t *out, float *in) {
+    for (int i = 0; i < 32768; i++) out[i] = f32_to_bf16(in[i]);
+}
+
+void cref_bf16_unpack_f32(float *out, uint16_t *in) {
+    for (int i = 0; i < 32768; i++) out[i] = bits_f32((uint32_t)in[i] << 16);
+}
+
+void cref_int8_dot_i32(int32_t *out, int8_t *a, int8_t *b) {
+    for (int i = 0; i < 1024; i++) {
+        int32_t acc = 0;
+        for (int k = 0; k < 128; k++) acc += (int32_t)a[i * 128 + k] * (int32_t)b[k];
+        out[i] = acc;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 35-38  sampling                                                     */
+/* ------------------------------------------------------------------ */
+
+int cref_argmax_f32(float *in) {
+    int best = 0;
+    for (int i = 1; i < 32768; i++) if (in[i] > in[best]) best = i;
+    return best;
+}
+
+void cref_top_k_f32(int *idx, float *val, float *in) {
+    for (int t = 0; t < 8; t++) {
+        val[t] = -INFINITY;
+        idx[t] = -1;
+    }
+    for (int i = 0; i < 32768; i++) top8_insert(idx, val, in[i], i);
+}
+
+int cref_top_p_f32(int *idx, float *prob, float *p, float mass) {
+    uint32_t key[32768];
+    int order[32768];
+    int tmp[32768];
+
+    for (int i = 0; i < 32768; i++) {
+        uint32_t b = f32_bits(p[i]);
+        key[i] = b ^ ((b >> 31) ? 0xFFFFFFFFu : 0x80000000u);
+        order[i] = i;
+    }
+    /* stable LSD radix sort, 4 passes of 8 bits, ascending key */
+    for (int pass = 0; pass < 4; pass++) {
+        int count[256] = {0};
+        int shift = 8 * pass;
+        for (int i = 0; i < 32768; i++) count[(key[order[i]] >> shift) & 0xFFu]++;
+        int pos[256];
+        int sum = 0;
+        for (int d = 0; d < 256; d++) {
+            pos[d] = sum;
+            sum += count[d];
+        }
+        for (int i = 0; i < 32768; i++) {
+            int o = order[i];
+            int d = (int)((key[o] >> shift) & 0xFFu);
+            tmp[pos[d]++] = o;
+        }
+        for (int i = 0; i < 32768; i++) order[i] = tmp[i];
+    }
+    /* descending output, equal keys emitted in their stable (index ascending)
+     * order by walking the ascending runs from the end */
+    int w = 0;
+    int end = 32768;
+    while (end > 0) {
+        int start = end - 1;
+        uint32_t k = key[order[start]];
+        while (start > 0 && key[order[start - 1]] == k) start--;
+        for (int t = start; t < end; t++) {
+            int o = order[t];
+            idx[w] = o;
+            prob[w] = p[o];
+            w++;
+        }
+        end = start;
+    }
+    float cum = 0.0f;
+    int count = 0;
+    for (int t = 0; t < 32768; t++) {
+        cum += prob[t];
+        count++;
+        if (cum >= mass) break;
+    }
+    for (int t = 0; t < count; t++) prob[t] /= cum;
+    for (int t = count; t < 32768; t++) { prob[t] = 0.0f; idx[t] = 0; }
+    return count;
+}
+
+int cref_multinomial_f32(float *p, uint64_t *state) {
+    uint64_t z = (state[0] += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    float u = (float)(z >> 40) * (1.0f / 16777216.0f);
+    float c = 0.0f;
+    for (int i = 0; i < 32768; i++) {
+        c += p[i];
+        if (u < c) return i;
+    }
+    return 32767;
+}
+
+/* ------------------------------------------------------------------ */
+/* 39-42  loss / optimizer                                             */
+/* ------------------------------------------------------------------ */
+
+float cref_cross_entropy_f32(float *logits, int *target) {
+    float loss = 0.0f;
+    for (int r = 0; r < 256; r++) {
+        float *x = logits + r * 128;
+        float m = -INFINITY;
+        for (int c = 0; c < 128; c++) if (x[c] > m) m = x[c];
+        float s = 0.0f;
+        for (int c = 0; c < 128; c++) s += expf(x[c] - m);
+        float lse = m + logf(s);
+        loss += lse - x[target[r]];
+    }
+    return loss / 256.0f;
+}
+
+float cref_mse_f32(float *a, float *b) {
+    float s = 0.0f;
+    for (int i = 0; i < 32768; i++) {
+        float d = a[i] - b[i];
+        s += d * d;
+    }
+    return s / 32768.0f;
+}
+
+void cref_sgd_step_f32(float *param, float *grad, float lr) {
+    for (int i = 0; i < 32768; i++) param[i] -= lr * grad[i];
+}
+
+void cref_adamw_step_f32(float *param, float *grad, float *m, float *v, float lr,
+                        float beta1, float beta2, float eps, float wd, int t) {
+    float bc1 = 1.0f - powf(beta1, (float)t);
+    float bc2 = 1.0f - powf(beta2, (float)t);
+    for (int i = 0; i < 32768; i++) {
+        float g = grad[i];
+        m[i] = beta1 * m[i] + (1.0f - beta1) * g;
+        v[i] = beta2 * v[i] + (1.0f - beta2) * g * g;
+        float mh = m[i] / bc1;
+        float vh = v[i] / bc2;
+        param[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * param[i]);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 43-45  tensor utilities                                             */
+/* ------------------------------------------------------------------ */
+
+void cref_transpose_f32(float *out, float *in) {
+    for (int r = 0; r < 256; r++)
+        for (int c = 0; c < 128; c++) out[c * 256 + r] = in[r * 128 + c];
+}
+
+void cref_layernorm_backward_f32(float *dx, float *dgamma, float *dbeta,
+                                 float *x, float *dy, float *gamma) {
+    for (int c = 0; c < 128; c++) { dgamma[c] = 0.0f; dbeta[c] = 0.0f; }
+    for (int r = 0; r < 256; r++) {
+        float *xr = x + r * 128;
+        float *dyr = dy + r * 128;
+        float *dxr = dx + r * 128;
+        float sum = 0.0f;
+        for (int c = 0; c < 128; c++) sum += xr[c];
+        float mu = sum / 128.0f;
+        float vs = 0.0f;
+        for (int c = 0; c < 128; c++) {
+            float d = xr[c] - mu;
+            vs += d * d;
+        }
+        float var = vs / 128.0f;
+        float inv = 1.0f / sqrtf(var + 1e-5f);
+        float s1 = 0.0f;
+        float s2 = 0.0f;
+        for (int c = 0; c < 128; c++) {
+            float xh = (xr[c] - mu) * inv;
+            s1 += dyr[c] * gamma[c];
+            s2 += dyr[c] * gamma[c] * xh;
+        }
+        for (int c = 0; c < 128; c++) {
+            float xh = (xr[c] - mu) * inv;
+            dxr[c] = gamma[c] * (dyr[c] - (s1 + xh * s2) / 128.0f) * inv;
+            dgamma[c] += dyr[c] * xh;
+            dbeta[c] += dyr[c];
+        }
+    }
+}
+
+void cref_embedding_gather_f32(float *out, float *table, int *tokens) {
+    for (int t = 0; t < 128; t++)
+        for (int d = 0; d < 64; d++) out[t * 64 + d] = table[tokens[t] * 64 + d];
+}
+
+/* ------------------------------------------------------------------ */
+/* 46-50  XENO-specific                                               */
+/* ------------------------------------------------------------------ */
+
+void cref_pareto_exp_f32(float *out, float *in) {
+    for (int i = 0; i < 32768; i++) {
+        float x = in[i];
+        if (x < 0.0f) {
+            out[i] = expf(x);
+        } else {
+            float t = 1.0f + 0.5f * x;
+            out[i] = 1.0f / (t * t);
+        }
+    }
+}
+
+void cref_sinkhorn_4x4_f32(float *out, float *in) {
+    for (int t = 0; t < 1024; t++) {
+        float m[4][4];
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++) m[r][c] = in[t * 16 + r * 4 + c];
+        for (int it = 0; it < 8; it++) {
+            for (int r = 0; r < 4; r++) {
+                float s = m[r][0] + m[r][1] + m[r][2] + m[r][3];
+                for (int c = 0; c < 4; c++) m[r][c] /= s;
+            }
+            for (int c = 0; c < 4; c++) {
+                float s = m[0][c] + m[1][c] + m[2][c] + m[3][c];
+                for (int r = 0; r < 4; r++) m[r][c] /= s;
+            }
+        }
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++) out[t * 16 + r * 4 + c] = m[r][c];
+    }
+}
+
+void cref_xeno_bf16_pack_unpack_f32(float *out, float *in) {
+    for (int i = 0; i < 32768; i += 2) {
+        uint16_t lo = f32_to_bf16(in[i]);
+        uint16_t hi = f32_to_bf16(in[i + 1]);
+        out[i] = bits_f32((uint32_t)lo << 16);
+        out[i + 1] = bits_f32((uint32_t)hi << 16);
+    }
+}
+
+void cref_xpv4_topk_f32(int *idx, float *score, float *db, float *query) {
+    for (int t = 0; t < 8; t++) {
+        score[t] = -INFINITY;
+        idx[t] = -1;
+    }
+    for (int r = 0; r < 1024; r++) {
+        float s = 0.0f;
+        for (int d = 0; d < 64; d++) s += db[r * 64 + d] * query[d];
+        top8_insert(idx, score, s, r);
+    }
+}
+
+void cref_histogram_softmax_f32(float *out, float *in) {
+    float lo = in[0];
+    float hi = in[0];
+    for (int i = 1; i < 32768; i++) {
+        if (in[i] < lo) lo = in[i];
+        if (in[i] > hi) hi = in[i];
+    }
+    int hist[256] = {0};
+    float range = hi - lo + 1e-12f;
+    for (int i = 0; i < 32768; i++) {
+        int bin = (int)((in[i] - lo) * 256.0f / range);
+        if (bin < 0) bin = 0;
+        if (bin > 255) bin = 255;
+        hist[bin]++;
+    }
+    float m = -INFINITY;
+    for (int j = 0; j < 256; j++) {
+        float hv = (float)hist[j];
+        if (hv > m) m = hv;
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < 256; j++) {
+        float e = expf((float)hist[j] - m);
+        out[j] = e;
+        sum += e;
+    }
+    for (int j = 0; j < 256; j++) out[j] /= sum;
+}

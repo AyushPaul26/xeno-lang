@@ -1,0 +1,19 @@
+const N: usize = 16
+
+@export
+fn dot(a: f32[N], b: f32[N]) -> f32 {
+  let acc: f32 = 0.0
+  for i in 0..N {
+    acc += a[i] * b[i]
+  }
+  return acc
+}
+
+@export
+fn softmax(x: f32[N]) -> void {
+  let m: f32 = -1e30
+  for i in 0..N { if x[i] > m { m = x[i] } }
+  let s: f32 = 0.0
+  for i in 0..N { x[i] = exp(x[i] - m); s += x[i] }
+  for i in 0..N { x[i] = x[i] / s }
+}

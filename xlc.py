@@ -1,0 +1,1168 @@
+#!/usr/bin/env python3
+"""xlc - the XL (Xeno-AI Language) compiler.
+
+XL v0.1: statically shaped tensors, C-like syntax, no heap/structs/strings.
+Compiles a .xl module to C99 + emits a JSON manifest of @export functions.
+
+Usage:
+  python xlc.py module.xl -o module.c --manifest module.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+# --------------------------------------------------------------------------
+# Lexer
+# --------------------------------------------------------------------------
+
+PUNCT = [
+    "..", "->", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=",
+    "<<=", ">>=", "&=", "|=", "^=", "<<", ">>",
+    "(", ")", "{", "}", "[", "]", ",", ":", ";", "+", "-", "*", "/", "%",
+    "=", "<", ">", "!", "?", "@", ".", "&", "|", "^", "~",
+]
+
+KEYWORDS = {
+    "fn", "let", "for", "in", "if", "else", "while", "return", "break",
+    "continue", "const", "true", "false",
+}
+
+BASE_TYPES = {
+    "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+    "usize", "bool", "void",
+}
+
+CTYPE = {
+    "f32": "float", "f64": "double",
+    "i8": "int8_t", "i16": "int16_t", "i32": "int32_t", "i64": "int64_t",
+    "u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
+    "usize": "size_t", "bool": "bool", "void": "void",
+}
+
+
+@dataclass
+class Tok:
+    kind: str          # id | num | punct | eof
+    val: str
+    line: int
+
+
+class XLError(Exception):
+    pass
+
+
+def lex(src: str) -> list[Tok]:
+    toks: list[Tok] = []
+    i, line, n = 0, 1, len(src)
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            line += 1
+            i += 1
+            continue
+        if c in " \t\r":
+            i += 1
+            continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            if j < 0:
+                raise XLError(f"line {line}: unterminated comment")
+            line += src.count("\n", i, j)
+            i = j + 2
+            continue
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            toks.append(Tok("id", src[i:j], line))
+            i = j
+            continue
+        if c.isdigit():
+            j = i + 1
+            if src.startswith("0x", i) or src.startswith("0X", i):
+                j = i + 2
+                while j < n and (src[j].isdigit() or src[j].lower() in "abcdef"):
+                    j += 1
+            else:
+                while j < n and src[j].isdigit():
+                    j += 1
+                if j < n and src[j] == "." and not src.startswith("..", j):
+                    j += 1
+                    while j < n and src[j].isdigit():
+                        j += 1
+                if j < n and src[j] in "eE":
+                    k = j + 1
+                    if k < n and src[k] in "+-":
+                        k += 1
+                    if k < n and src[k].isdigit():
+                        j = k
+                        while j < n and src[j].isdigit():
+                            j += 1
+            toks.append(Tok("num", src[i:j], line))
+            i = j
+            continue
+        for p in PUNCT:
+            if src.startswith(p, i):
+                toks.append(Tok("punct", p, line))
+                i += len(p)
+                break
+        else:
+            raise XLError(f"line {line}: unexpected character {c!r}")
+    toks.append(Tok("eof", "", line))
+    return toks
+
+
+# --------------------------------------------------------------------------
+# AST
+# --------------------------------------------------------------------------
+
+@dataclass
+class TypeRef:
+    base: str
+    dims: list[Any] = field(default_factory=list)
+
+
+@dataclass
+class Type:
+    base: str
+    dims: tuple[int, ...] = ()
+
+    @property
+    def is_array(self) -> bool:
+        return bool(self.dims)
+
+    @property
+    def flat(self) -> int:
+        p = 1
+        for d in self.dims:
+            p *= d
+        return p
+
+    def __str__(self) -> str:
+        return self.base + "".join(f"[{d}]" for d in self.dims)
+
+
+class Node:
+    ty: Optional[Type] = None
+
+
+@dataclass
+class Num(Node):
+    raw: str
+
+
+@dataclass
+class BoolLit(Node):
+    value: bool
+
+
+@dataclass
+class Ident(Node):
+    name: str
+
+
+@dataclass
+class Cast(Node):
+    type: TypeRef
+    expr: Node
+
+
+@dataclass
+class Un(Node):
+    op: str
+    expr: Node
+
+
+@dataclass
+class Bin(Node):
+    op: str
+    left: Node
+    right: Node
+
+
+@dataclass
+class Ternary(Node):
+    cond: Node
+    a: Node
+    b: Node
+
+
+@dataclass
+class Call(Node):
+    name: str
+    args: list[Node]
+
+
+@dataclass
+class Index(Node):
+    base: Node
+    indices: list[Node]
+
+
+@dataclass
+class Let(Node):
+    name: str
+    type_ref: Optional[TypeRef]
+    expr: Optional[Node]
+
+
+@dataclass
+class Assign(Node):
+    target: Node
+    op: str
+    expr: Node
+
+
+@dataclass
+class For(Node):
+    var: str
+    start: Node
+    end: Node
+    body: "Block"
+
+
+@dataclass
+class While(Node):
+    cond: Node
+    body: "Block"
+
+
+@dataclass
+class If(Node):
+    cond: Node
+    then: "Block"
+    otherwise: Optional["Block | If"]
+
+
+@dataclass
+class Return(Node):
+    expr: Optional[Node]
+
+
+@dataclass
+class Break(Node):
+    pass
+
+
+@dataclass
+class Continue(Node):
+    pass
+
+
+@dataclass
+class ExprStmt(Node):
+    expr: Node
+
+
+@dataclass
+class Block(Node):
+    stmts: list[Node]
+
+
+@dataclass
+class ConstDecl:
+    name: str
+    type_ref: TypeRef
+    expr: Node
+
+
+@dataclass
+class Param:
+    name: str
+    type_ref: TypeRef
+
+
+@dataclass
+class Fn:
+    name: str
+    attrs: dict[str, Any]
+    params: list[Param]
+    ret: Optional[TypeRef]
+    body: Block
+
+
+@dataclass
+class Program:
+    decls: list[Any]
+
+
+# --------------------------------------------------------------------------
+# Parser
+# --------------------------------------------------------------------------
+
+class Parser:
+    def __init__(self, toks: list[Tok]):
+        self.t = toks
+        self.i = 0
+
+    def peek(self, k: int = 0) -> Tok:
+        return self.t[self.i + k]
+
+    def at(self, val: str) -> bool:
+        tok = self.peek()
+        return tok.val == val and tok.kind in ("punct", "id")
+
+    def at_id(self, val: Optional[str] = None) -> bool:
+        tok = self.peek()
+        return tok.kind == "id" and (val is None or tok.val == val)
+
+    def eat(self, val: str) -> bool:
+        if self.at(val):
+            self.i += 1
+            return True
+        return False
+
+    def expect(self, val: str) -> Tok:
+        if not self.at(val):
+            tok = self.peek()
+            raise XLError(f"line {tok.line}: expected {val!r}, got {tok.val!r}")
+        tok = self.peek()
+        self.i += 1
+        return tok
+
+    def expect_id(self) -> str:
+        tok = self.peek()
+        if tok.kind != "id":
+            raise XLError(f"line {tok.line}: expected identifier, got {tok.val!r}")
+        self.i += 1
+        return tok.val
+
+    def parse(self) -> Program:
+        decls = []
+        while self.peek().kind != "eof":
+            if self.at("const"):
+                decls.append(self.parse_const())
+            else:
+                decls.append(self.parse_fn())
+        return Program(decls)
+
+    def parse_const(self) -> ConstDecl:
+        self.expect("const")
+        name = self.expect_id()
+        self.expect(":")
+        tr = self.parse_type()
+        self.expect("=")
+        expr = self.parse_expr()
+        return ConstDecl(name, tr, expr)
+
+    def parse_attrs(self) -> dict[str, Any]:
+        attrs: dict[str, Any] = {}
+        while self.at("@"):
+            self.expect("@")
+            name = self.expect_id()
+            args: list[Any] = []
+            if self.eat("("):
+                while not self.at(")"):
+                    args.append(self.parse_expr())
+                    if not self.eat(","):
+                        break
+                self.expect(")")
+            attrs[name] = args
+        return attrs
+
+    def parse_fn(self) -> Fn:
+        attrs = self.parse_attrs()
+        self.expect("fn")
+        name = self.expect_id()
+        self.expect("(")
+        params: list[Param] = []
+        while not self.at(")"):
+            pname = self.expect_id()
+            self.expect(":")
+            params.append(Param(pname, self.parse_type()))
+            if not self.eat(","):
+                break
+        self.expect(")")
+        ret = None
+        if self.eat("->"):
+            ret = self.parse_type()
+        body = self.parse_block()
+        return Fn(name, attrs, params, ret, body)
+
+    def parse_type(self) -> TypeRef:
+        base = self.expect_id()
+        dims = []
+        while self.at("["):
+            self.expect("[")
+            dims.append(self.parse_expr())
+            self.expect("]")
+        return TypeRef(base, dims)
+
+    def parse_block(self) -> Block:
+        self.expect("{")
+        stmts = []
+        while not self.at("}"):
+            if self.eat(";"):
+                continue
+            stmts.append(self.parse_stmt())
+        self.expect("}")
+        return Block(stmts)
+
+    def parse_stmt(self) -> Node:
+        tok = self.peek()
+        if self.at("let"):
+            self.expect("let")
+            name = self.expect_id()
+            tr = None
+            if self.eat(":"):
+                tr = self.parse_type()
+            expr = None
+            if self.eat("="):
+                expr = self.parse_expr()
+            return Let(name, tr, expr)
+        if self.at("for"):
+            self.expect("for")
+            var = self.expect_id()
+            self.expect("in")
+            start = self.parse_expr()
+            self.expect("..")
+            end = self.parse_expr()
+            return For(var, start, end, self.parse_block())
+        if self.at("while"):
+            self.expect("while")
+            cond = self.parse_expr()
+            return While(cond, self.parse_block())
+        if self.at("if"):
+            return self.parse_if()
+        if self.at("return"):
+            self.expect("return")
+            expr = None
+            if not self.at("}"):
+                expr = self.parse_expr()
+            return Return(expr)
+        if self.at("break"):
+            self.expect("break")
+            return Break()
+        if self.at("continue"):
+            self.expect("continue")
+            return Continue()
+        expr = self.parse_expr()
+        if self.peek().kind == "punct" and self.peek().val in (
+                "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
+            op = self.peek().val
+            self.i += 1
+            return Assign(expr, op, self.parse_expr())
+        return ExprStmt(expr)
+
+    def parse_if(self) -> If:
+        self.expect("if")
+        cond = self.parse_expr()
+        then = self.parse_block()
+        otherwise = None
+        if self.eat("else"):
+            otherwise = self.parse_if() if self.at("if") else self.parse_block()
+        return If(cond, then, otherwise)
+
+    # precedence climbing
+    def parse_expr(self) -> Node:
+        return self.parse_ternary()
+
+    def parse_ternary(self) -> Node:
+        cond = self.parse_or()
+        if self.eat("?"):
+            a = self.parse_expr()
+            self.expect(":")
+            b = self.parse_ternary()
+            return Ternary(cond, a, b)
+        return cond
+
+    def _binary(self, sub, ops) -> Node:
+        left = sub()
+        while self.peek().kind == "punct" and self.peek().val in ops:
+            op = self.peek().val
+            self.i += 1
+            left = Bin(op, left, sub())
+        return left
+
+    def parse_or(self) -> Node:
+        return self._binary(self.parse_and, ("||",))
+
+    def parse_and(self) -> Node:
+        return self._binary(self.parse_bitor, ("&&",))
+
+    def parse_bitor(self) -> Node:
+        return self._binary(self.parse_bitxor, ("|",))
+
+    def parse_bitxor(self) -> Node:
+        return self._binary(self.parse_bitand, ("^",))
+
+    def parse_bitand(self) -> Node:
+        return self._binary(self.parse_eq, ("&",))
+
+    def parse_eq(self) -> Node:
+        return self._binary(self.parse_cmp, ("==", "!="))
+
+    def parse_cmp(self) -> Node:
+        return self._binary(self.parse_shift, ("<", "<=", ">", ">="))
+
+    def parse_shift(self) -> Node:
+        return self._binary(self.parse_add, ("<<", ">>"))
+
+    def parse_add(self) -> Node:
+        return self._binary(self.parse_mul, ("+", "-"))
+
+    def parse_mul(self) -> Node:
+        return self._binary(self.parse_unary, ("*", "/", "%"))
+
+    def parse_unary(self) -> Node:
+        if self.peek().kind == "punct" and self.peek().val in ("-", "+", "!", "~"):
+            op = self.peek().val
+            self.i += 1
+            return Un(op, self.parse_unary())
+        return self.parse_postfix()
+
+    def parse_postfix(self) -> Node:
+        e = self.parse_primary()
+        while True:
+            if self.eat("("):
+                args = []
+                while not self.at(")"):
+                    args.append(self.parse_expr())
+                    if not self.eat(","):
+                        break
+                self.expect(")")
+                if not isinstance(e, Ident):
+                    raise XLError(f"line {self.peek().line}: call target must be a name")
+                e = Call(e.name, args)
+            elif self.eat("["):
+                idx = [self.parse_expr()]
+                while self.eat(","):
+                    idx.append(self.parse_expr())
+                self.expect("]")
+                e = Index(e, idx)
+            else:
+                return e
+
+    def parse_primary(self) -> Node:
+        tok = self.peek()
+        if tok.kind == "num":
+            self.i += 1
+            return Num(tok.val)
+        if tok.kind == "id":
+            if tok.val in ("true", "false"):
+                self.i += 1
+                return BoolLit(tok.val == "true")
+            if tok.val in BASE_TYPES and self.peek(1).val == "(":
+                self.i += 1
+                self.expect("(")
+                e = self.parse_expr()
+                self.expect(")")
+                return Cast(TypeRef(tok.val), e)
+            self.i += 1
+            return Ident(tok.val)
+        if tok.val == "(":
+            self.i += 1
+            e = self.parse_expr()
+            self.expect(")")
+            return e
+        raise XLError(f"line {tok.line}: unexpected token {tok.val!r}")
+
+
+# --------------------------------------------------------------------------
+# Shape / type checker
+# --------------------------------------------------------------------------
+
+MATH1 = {
+    "sqrt", "rsqrt", "exp", "exp2", "log", "log2", "tanh", "erf", "sin", "cos",
+    "tan", "atan", "floor", "ceil", "round", "fabs", "sigmoid",
+}
+MATH2 = {"pow", "fmin", "fmax", "atan2", "copysign"}
+MATH3 = {"fma", "clamp"}
+SPEAR1 = {"softplus", "mish", "normcdf", "huber", "smoothstep", "smootherstep", "lorentz"}
+SPEAR2 = {"swiglu"}
+FAST1 = {"exp_fast", "tanh_fast", "silu_fast", "gelu_fast", "sigmoid_fast"}
+
+
+def is_float(t: Type) -> bool:
+    return t.base in ("f32", "f64")
+
+
+def is_int(t: Type) -> bool:
+    return t.base in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize")
+
+
+def is_num(t: Type) -> bool:
+    return is_float(t) or is_int(t)
+
+
+class Checker:
+    def __init__(self, prog: Program):
+        self.prog = prog
+        self.consts: dict[str, int] = {}
+        self.fns: dict[str, tuple[list[tuple[str, Type]], Type]] = {}
+        self.current_ret = Type("void")
+
+    def eval_const(self, e: Node) -> int:
+        if isinstance(e, Num):
+            return int(float(e.raw)) if ("." in e.raw or "e" in e.raw.lower()) else int(e.raw, 0)
+        if isinstance(e, Ident):
+            if e.name not in self.consts:
+                raise XLError(f"unknown constant {e.name!r}")
+            return self.consts[e.name]
+        if isinstance(e, Un):
+            v = self.eval_const(e.expr)
+            return -v if e.op == "-" else v
+        if isinstance(e, Bin):
+            a, b = self.eval_const(e.left), self.eval_const(e.right)
+            return {
+                "+": a + b, "-": a - b, "*": a * b,
+                "/": a // b if b else 0, "%": a % b if b else 0,
+            }[e.op]
+        if isinstance(e, Cast):
+            return self.eval_const(e.expr)
+        raise XLError("constant expression required")
+
+    def resolve(self, tr: TypeRef) -> Type:
+        if tr.base not in BASE_TYPES:
+            raise XLError(f"unknown type {tr.base!r}")
+        dims = []
+        for d in tr.dims:
+            v = self.eval_const(d)
+            if v <= 0:
+                raise XLError(f"array dimension must be positive, got {v}")
+            dims.append(v)
+        return Type(tr.base, tuple(dims))
+
+    def check(self) -> None:
+        for d in self.prog.decls:
+            if isinstance(d, ConstDecl):
+                self.consts[d.name] = self.eval_const(d.expr)
+        for d in self.prog.decls:
+            if isinstance(d, Fn):
+                params = [(p.name, self.resolve(p.type_ref)) for p in d.params]
+                ret = self.resolve(d.ret) if d.ret else Type("void")
+                if d.name in self.fns:
+                    raise XLError(f"duplicate function {d.name!r}")
+                self.fns[d.name] = (params, ret)
+        for d in self.prog.decls:
+            if isinstance(d, Fn):
+                self.check_fn(d)
+
+    def check_fn(self, fn: Fn) -> None:
+        params, ret = self.fns[fn.name]
+        self.current_ret = ret
+        env: dict[str, Type] = {}
+        for name, t in params:
+            if name in env:
+                raise XLError(f"{fn.name}: duplicate parameter {name!r}")
+            env[name] = t
+        self.check_block(fn.body, env)
+        if ret.base != "void" and not self.returns(fn.body):
+            raise XLError(f"{fn.name}: missing return of {ret}")
+
+    def returns(self, b: Block) -> bool:
+        for s in b.stmts:
+            if isinstance(s, Return):
+                return True
+            if isinstance(s, If):
+                if s.otherwise is not None:
+                    o = s.otherwise
+                    if isinstance(o, Block) and self.returns(o):
+                        return True
+                    if isinstance(o, If) and self.returns(Block([o])):
+                        return True
+        return False
+
+    def check_block(self, b: Block, env: dict[str, Type]) -> None:
+        for s in b.stmts:
+            self.check_stmt(s, env)
+
+    def check_stmt(self, s: Node, env: dict[str, Type]) -> None:
+        if isinstance(s, Let):
+            if s.type_ref is not None:
+                t = self.resolve(s.type_ref)
+                if s.expr is not None:
+                    et = self.infer(s.expr, env)
+                    if t.is_array:
+                        if not et.is_array and not is_num(et):
+                            raise XLError(f"let {s.name}: expected array or scalar fill")
+                    elif et != t and not (is_num(et) and is_num(t)):
+                        raise XLError(f"let {s.name}: {et} vs {t}")
+                env[s.name] = t
+                return
+            if s.expr is None:
+                raise XLError(f"let {s.name}: needs a type or initializer")
+            t = self.infer(s.expr, env)
+            if t.is_array:
+                raise XLError(f"let {s.name}: array needs an explicit type")
+            env[s.name] = t
+            return
+        if isinstance(s, Assign):
+            tt = self.infer(s.target, env)
+            et = self.infer(s.expr, env)
+            if tt.is_array:
+                raise XLError("cannot assign to a whole array")
+            if not (is_num(tt) and is_num(et)) and tt.base != et.base:
+                raise XLError(f"assignment {tt} = {et}")
+            return
+        if isinstance(s, For):
+            self.infer(s.start, env)
+            self.infer(s.end, env)
+            inner = dict(env)
+            inner[s.var] = Type("usize")
+            self.check_block(s.body, inner)
+            return
+        if isinstance(s, While):
+            self.infer(s.cond, env)
+            self.check_block(s.body, dict(env))
+            return
+        if isinstance(s, If):
+            self.infer(s.cond, env)
+            self.check_block(s.then, dict(env))
+            if s.otherwise is not None:
+                if isinstance(s.otherwise, If):
+                    self.check_stmt(s.otherwise, env)
+                else:
+                    self.check_block(s.otherwise, dict(env))
+            return
+        if isinstance(s, Return):
+            if s.expr is not None:
+                t = self.infer(s.expr, env)
+                if self.current_ret.base == "void":
+                    raise XLError("return with value in void function")
+                if t.is_array:
+                    raise XLError("cannot return an array")
+            elif self.current_ret.base != "void":
+                raise XLError(f"return needs {self.current_ret}")
+            return
+        if isinstance(s, (Break, Continue)):
+            return
+        if isinstance(s, ExprStmt):
+            self.infer(s.expr, env)
+            return
+        raise XLError(f"unhandled statement {type(s).__name__}")
+
+    def infer(self, e: Node, env: dict[str, Type]) -> Type:
+        if isinstance(e, Num):
+            t = Type("f32") if ("." in e.raw or "e" in e.raw.lower()) else Type("i32")
+        elif isinstance(e, BoolLit):
+            t = Type("bool")
+        elif isinstance(e, Ident):
+            if e.name in env:
+                t = env[e.name]
+            elif e.name in self.consts:
+                t = Type("usize")
+            else:
+                raise XLError(f"unknown identifier {e.name!r}")
+        elif isinstance(e, Cast):
+            t = self.resolve(e.type)
+            if t.is_array:
+                raise XLError("cast to array type")
+            self.infer(e.expr, env)
+        elif isinstance(e, Un):
+            a = self.infer(e.expr, env)
+            t = Type("bool") if e.op == "!" else a
+        elif isinstance(e, Bin):
+            a = self.infer(e.left, env)
+            b = self.infer(e.right, env)
+            if a.is_array or b.is_array:
+                raise XLError("arrays cannot be used directly in arithmetic; index them")
+            if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+                t = Type("bool")
+            elif is_float(a) or is_float(b):
+                t = Type("f64") if "f64" in (a.base, b.base) else Type("f32")
+            else:
+                t = a if is_int(a) else b
+        elif isinstance(e, Ternary):
+            self.infer(e.cond, env)
+            a = self.infer(e.a, env)
+            b = self.infer(e.b, env)
+            if a.is_array or b.is_array:
+                raise XLError("ternary on arrays is not supported")
+            t = Type("f64") if "f64" in (a.base, b.base) else a
+        elif isinstance(e, Call):
+            t = self.infer_call(e, env)
+        elif isinstance(e, Index):
+            bt = self.infer(e.base, env)
+            if not bt.is_array:
+                raise XLError("indexing a non-array")
+            if len(e.indices) > len(bt.dims):
+                raise XLError(f"too many indices for {bt}")
+            for ix in e.indices:
+                it = self.infer(ix, env)
+                if it.is_array or not (is_int(it) or it.base in ("f32", "f64")):
+                    raise XLError("index must be an integer")
+            t = Type(bt.base, bt.dims[len(e.indices):])
+        else:
+            raise XLError(f"unhandled expression {type(e).__name__}")
+        e.ty = t
+        return t
+
+    def infer_call(self, e: Call, env: dict[str, Type]) -> Type:
+        n = len(e.args)
+        if e.name in self.fns:
+            params, ret = self.fns[e.name]
+            if n != len(params):
+                raise XLError(f"{e.name}: expected {len(params)} args, got {n}")
+            for arg, (pname, pt) in zip(e.args, params):
+                at = self.infer(arg, env)
+                if pt.is_array:
+                    if not at.is_array or at.dims != pt.dims or at.base != pt.base:
+                        raise XLError(f"{e.name}({pname}): expected {pt}, got {at}")
+                elif at.is_array:
+                    raise XLError(f"{e.name}({pname}): expected scalar, got {at}")
+            return ret
+        if e.name in MATH1 or e.name in MATH2 or e.name in MATH3 or e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
+            for a in e.args:
+                at = self.infer(a, env)
+                if at.is_array:
+                    raise XLError(f"{e.name}: array argument")
+            if e.name in SPEAR2:
+                want = 2
+            elif e.name in SPEAR1 or e.name in FAST1:
+                want = 1
+            else:
+                want = 1 if e.name in MATH1 else (3 if e.name in MATH3 else 2)
+            if n != want:
+                raise XLError(f"{e.name}: expected {want} args, got {n}")
+            if e.name in ("clamp",):
+                return e.args[0].ty  # type: ignore[return-value]
+            t = e.args[0].ty  # type: ignore[assignment]
+            if any(a.ty and a.ty.base == "f64" for a in e.args):
+                return Type("f64")
+            return t
+        if e.name in ("min", "max"):
+            if n != 2:
+                raise XLError(f"{e.name}: expected 2 args")
+            a = self.infer(e.args[0], env)
+            b = self.infer(e.args[1], env)
+            if is_float(a) or is_float(b):
+                return Type("f64") if "f64" in (a.base, b.base) else Type("f32")
+            return a
+        if e.name == "select":
+            if n != 3:
+                raise XLError("select: expected 3 args")
+            self.infer(e.args[0], env)
+            a = self.infer(e.args[1], env)
+            self.infer(e.args[2], env)
+            return a
+        if e.name == "bits_f32":
+            if n != 1:
+                raise XLError("bits_f32: expected 1 arg")
+            self.infer(e.args[0], env)
+            return Type("u32")
+        if e.name == "from_bits_f32":
+            if n != 1:
+                raise XLError("from_bits_f32: expected 1 arg")
+            self.infer(e.args[0], env)
+            return Type("f32")
+        if e.name == "lcg_next":
+            if n != 1:
+                raise XLError("lcg_next: expected 1 arg")
+            self.infer(e.args[0], env)
+            return Type("u32")
+        if e.name == "popcount":
+            if n != 1:
+                raise XLError("popcount: expected 1 arg")
+            self.infer(e.args[0], env)
+            return Type("i32")
+        raise XLError(f"unknown function {e.name!r}")
+
+
+# --------------------------------------------------------------------------
+# C codegen
+# --------------------------------------------------------------------------
+
+class Codegen:
+    def __init__(self, prog: Program, checker: Checker):
+        self.prog = prog
+        self.ck = checker
+        self.lines: list[str] = []
+        self.ind = 0
+        self.tmp = 0
+        self.fn_attrs: dict[str, Any] = {}
+
+    def emit(self, s: str = "") -> None:
+        self.lines.append("    " * self.ind + s)
+
+    def ctype(self, t: Type) -> str:
+        return CTYPE[t.base]
+
+    def param_decl(self, name: str, t: Type) -> str:
+        if t.is_array:
+            return f"{self.ctype(t)} *restrict {name}"
+        return f"{self.ctype(t)} {name}"
+
+    def generate(self) -> str:
+        out = ["/* generated by xlc - do not edit */",
+               '#include "xl_runtime.h"', ""]
+        # forward declarations
+        for d in self.prog.decls:
+            if isinstance(d, Fn):
+                params, ret = self.ck.fns[d.name]
+                sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
+                quals = "" if "export" in d.attrs else "static inline "
+                out.append(f"{quals}{self.ctype(ret)} xl_{d.name}({sig});")
+        out.append("")
+        for d in self.prog.decls:
+            if isinstance(d, Fn):
+                out.extend(self.gen_fn(d))
+                out.append("")
+        return "\n".join(out) + "\n"
+
+    def gen_fn(self, fn: Fn) -> list[str]:
+        self.lines = []
+        self.ind = 0
+        params, ret = self.ck.fns[fn.name]
+        sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
+        quals = "" if "export" in fn.attrs else "static inline "
+        self.emit(f"{quals}{self.ctype(ret)} xl_{fn.name}({sig}) {{")
+        self.ind += 1
+        env = {n: t for n, t in params}
+        self.fn_attrs = fn.attrs
+        self.gen_block(fn.body, env, top=True)
+        self.ind -= 1
+        self.emit("}")
+        return self.lines
+
+    def gen_block(self, b: Block, env: dict[str, Type], top: bool = False) -> None:
+        for s in b.stmts:
+            self.gen_stmt(s, env)
+
+    def gen_stmt(self, s: Node, env: dict[str, Type]) -> None:
+        if isinstance(s, Let):
+            t = self.ck.resolve(s.type_ref) if s.type_ref is not None else s.expr.ty  # type: ignore[union-attr]
+            env[s.name] = t
+            if t.is_array:
+                if s.expr is not None and s.expr.ty is not None and s.expr.ty.is_array:
+                    self.emit(f"{self.ctype(t)} {s.name}[{t.flat}];")
+                    self.emit(f"memcpy({s.name}, {self.expr(s.expr)}, sizeof({s.name}));")
+                elif s.expr is not None and not self.is_zero(s.expr):
+                    self.emit(f"{self.ctype(t)} {s.name}[{t.flat}];")
+                    self.tmp += 1
+                    k = f"_i{self.tmp}"
+                    self.emit(f"for (size_t {k} = 0; {k} < {t.flat}; ++{k}) {s.name}[{k}] = {self.expr(s.expr)};")
+                else:
+                    self.emit(f"{self.ctype(t)} {s.name}[{t.flat}] = {{0}};")
+            else:
+                if s.expr is None:
+                    self.emit(f"{self.ctype(t)} {s.name} = 0;")
+                else:
+                    self.emit(f"{self.ctype(t)} {s.name} = {self.expr(s.expr)};")
+            return
+        if isinstance(s, Assign):
+            lhs = self.expr(s.target)
+            self.emit(f"{lhs} {s.op} {self.expr(s.expr)};")
+            return
+        if isinstance(s, For):
+            v = s.var
+            self.emit(f"for (size_t {v} = (size_t)({self.expr(s.start)}); {v} < (size_t)({self.expr(s.end)}); ++{v}) {{")
+            self.ind += 1
+            inner = dict(env)
+            inner[v] = Type("usize")
+            self.gen_block(s.body, inner)
+            self.ind -= 1
+            self.emit("}")
+            return
+        if isinstance(s, While):
+            self.emit(f"while ({self.expr(s.cond)}) {{")
+            self.ind += 1
+            self.gen_block(s.body, dict(env))
+            self.ind -= 1
+            self.emit("}")
+            return
+        if isinstance(s, If):
+            self.emit(f"if ({self.expr(s.cond)}) {{")
+            self.ind += 1
+            self.gen_block(s.then, dict(env))
+            self.ind -= 1
+            if s.otherwise is not None:
+                if isinstance(s.otherwise, If):
+                    self.emit("} else {")
+                    self.gen_else_if(s.otherwise, env)
+                else:
+                    self.emit("} else {")
+                    self.gen_block(s.otherwise, dict(env))
+            self.emit("}")
+            return
+        if isinstance(s, Return):
+            self.emit("return" + (f" {self.expr(s.expr)}" if s.expr else "") + ";")
+            return
+        if isinstance(s, Break):
+            self.emit("break;")
+            return
+        if isinstance(s, Continue):
+            self.emit("continue;")
+            return
+        if isinstance(s, ExprStmt):
+            self.emit(f"{self.expr(s.expr)};")
+            return
+        raise XLError(f"codegen: unhandled {type(s).__name__}")
+
+    def gen_else_if(self, s: If, env: dict[str, Type]) -> None:
+        self.ind += 1
+        self.emit(f"if ({self.expr(s.cond)}) {{")
+        self.ind += 1
+        self.gen_block(s.then, dict(env))
+        self.ind -= 1
+        if s.otherwise is not None:
+            if isinstance(s.otherwise, If):
+                self.emit("} else {")
+                self.gen_else_if(s.otherwise, env)
+            else:
+                self.emit("} else {")
+                self.ind += 1
+                self.gen_block(s.otherwise, dict(env))
+                self.ind -= 1
+        self.emit("}")
+        self.ind -= 1
+
+    def is_zero(self, e: Node) -> bool:
+        return isinstance(e, Num) and float(e.raw) == 0.0
+
+    def expr(self, e: Node) -> str:
+        if isinstance(e, Num):
+            if ("." in e.raw or "e" in e.raw.lower()) and e.ty and e.ty.base == "f32":
+                return e.raw + "f"
+            return e.raw
+        if isinstance(e, BoolLit):
+            return "true" if e.value else "false"
+        if isinstance(e, Ident):
+            if e.name in self.ck.consts:
+                return str(self.ck.consts[e.name])
+            return e.name
+        if isinstance(e, Cast):
+            t = self.ck.resolve(e.type)
+            return f"(({self.ctype(t)})({self.expr(e.expr)}))"
+        if isinstance(e, Un):
+            return f"({e.op}{self.expr(e.expr)})"
+        if isinstance(e, Bin):
+            op = e.op
+            if op == "&&":
+                op = "&&"
+            elif op == "||":
+                op = "||"
+            return f"({self.expr(e.left)} {op} {self.expr(e.right)})"
+        if isinstance(e, Ternary):
+            return f"({self.expr(e.cond)} ? {self.expr(e.a)} : {self.expr(e.b)})"
+        if isinstance(e, Call):
+            return self.call(e)
+        if isinstance(e, Index):
+            ptr, off, dims = self.index_parts(e)
+            if e.ty and e.ty.is_array:
+                return f"({ptr} + {off})"
+            return f"({ptr})[{off}]"
+        raise XLError(f"codegen: unhandled expr {type(e).__name__}")
+
+    def index_parts(self, e: Index) -> tuple[str, str, tuple[int, ...]]:
+        base_ty = e.base.ty
+        assert base_ty is not None
+        ptr = self.expr(e.base) if base_ty.is_array else ""
+        if isinstance(e.base, Ident):
+            ptr = e.base.name
+        elif isinstance(e.base, Index):
+            ptr = self.expr(e.base)
+        terms = []
+        for k, ix in enumerate(e.indices):
+            stride = 1
+            for d in base_ty.dims[k + 1:]:
+                stride *= d
+            idx = self.expr(ix)
+            terms.append(idx if stride == 1 else f"({idx})*{stride}")
+        off = " + ".join(terms) if terms else "0"
+        return ptr, off, base_ty.dims[len(e.indices):]
+
+    def call(self, e: Call) -> str:
+        n = e.name
+        args = [self.expr(a) for a in e.args]
+        if n in self.ck.fns:
+            return f"xl_{n}({', '.join(args)})"
+        if n in MATH1:
+            suff = "f" if e.args[0].ty and e.args[0].ty.base == "f32" else ""
+            if n == "rsqrt":
+                return f"(1.0f/({('sqrtf' if suff else 'sqrt')}({args[0]})))"
+            if n == "sigmoid":
+                return f"xl_sigmoid_f({args[0]})" if suff == "f" else f"xl_sigmoid_d({args[0]})"
+            return f"{n}{suff}({args[0]})"
+        if n in MATH2:
+            suff = "f" if (e.args[0].ty and e.args[0].ty.base == "f32") else ""
+            if n in ("fmin", "fmax"):
+                return f"{n}{suff}({args[0]}, {args[1]})"
+            return f"{n}{suff}({', '.join(args)})"
+        if n in MATH3:
+            if n == "clamp":
+                return f"xl_clamp({args[0]}, {args[1]}, {args[2]})"
+            suff = "f" if (e.args[0].ty and e.args[0].ty.base == "f32") else ""
+            return f"fma{suff}({', '.join(args)})"
+        if n in SPEAR1 or n in SPEAR2:
+            return f"xl_{n}({', '.join(args)})"
+        if n in FAST1:
+            return f"xl_{n}({', '.join(args)})"
+        if n in ("min", "max"):
+            op = "<" if n == "min" else ">"
+            a, b = args
+            return f"(({a}) {op} ({b}) ? ({a}) : ({b}))"
+        if n == "select":
+            return f"(({args[0]}) ? ({args[1]}) : ({args[2]}))"
+        if n == "bits_f32":
+            return f"xl_bits_f32({args[0]})"
+        if n == "from_bits_f32":
+            return f"xl_from_bits_f32({args[0]})"
+        if n == "lcg_next":
+            return f"xl_lcg_next({args[0]})"
+        if n == "popcount":
+            return f"xl_popcount({args[0]})"
+        raise XLError(f"codegen: unknown call {n!r}")
+
+
+# --------------------------------------------------------------------------
+# Driver
+# --------------------------------------------------------------------------
+
+def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
+    prog = Parser(lex(src)).parse()
+    ck = Checker(prog)
+    ck.check()
+    c = Codegen(prog, ck)
+    code = c.generate()
+    manifest = []
+    for d in prog.decls:
+        if isinstance(d, Fn) and "export" in d.attrs:
+            params, ret = ck.fns[d.name]
+            manifest.append({
+                "name": d.name,
+                "ret": str(ret),
+                "ret_base": ret.base,
+                "args": [
+                    {"name": n, "type": str(t), "base": t.base,
+                     "dims": list(t.dims), "len": t.flat if t.is_array else 1,
+                     "array": t.is_array}
+                    for n, t in params
+                ],
+            })
+    return code, manifest
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="XL compiler")
+    ap.add_argument("input")
+    ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("--manifest")
+    args = ap.parse_args(argv)
+    try:
+        with open(args.input, "r", encoding="utf-8") as f:
+            src = f.read()
+        code, manifest = compile_source(src)
+    except XLError as ex:
+        print(f"xlc: error: {ex}", file=sys.stderr)
+        return 1
+    with open(args.output, "w", encoding="utf-8") as f:
+        f.write(code)
+    if args.manifest:
+        with open(args.manifest, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+    print(f"xlc: {args.input} -> {args.output} ({len(manifest)} exported kernels)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

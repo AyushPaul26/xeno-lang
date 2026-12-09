@@ -1,0 +1,13 @@
+const N: usize = 16
+
+@export
+fn relu(out: f32[N], x: f32[N]) -> void {
+  for i in 0..N { out[i] = x[i] > 0.0 ? x[i] : 0.0 }
+}
+
+@export
+fn dot(a: f32[N], b: f32[N]) -> f32 {
+  let s: f32 = 0.0
+  for i in 0..N { s += a[i] * b[i] }
+  return s
+}

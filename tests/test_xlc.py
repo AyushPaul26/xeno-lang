@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Compiler tests for XL v0.1. Run: python xeno-lang/tests/test_xlc.py"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import xlc  # noqa: E402
+
+
+def compile_src(src):
+    return xlc.compile_source(src)
+
+
+class TestXL(unittest.TestCase):
+    def test_dot(self):
+        code, manifest = compile_src("""
+const N: usize = 8
+@export
+fn dot(a: f32[N], b: f32[N]) -> f32 {
+  let acc: f32 = 0.0
+  for i in 0..N { acc += a[i] * b[i] }
+  return acc
+}
+""")
+        self.assertIn("float xl_dot(float *restrict a, float *restrict b)", code)
+        self.assertEqual(manifest[0]["name"], "dot")
+        self.assertEqual(manifest[0]["args"][0]["len"], 8)
+
+    def test_bitwise_and_hex(self):
+        code, _ = compile_src("""
+@export
+fn mix(x: u32, y: u32) -> u32 {
+  let z: u32 = x ^ (y << 3)
+  z = z & 0xFFFF
+  z |= (x >> 2)
+  return ~z
+}
+""")
+        self.assertIn("0xFFFF", code)
+        self.assertIn("^", code)
+
+    def test_2d_index(self):
+        code, _ = compile_src("""
+const M: usize = 4
+const N: usize = 8
+@export
+fn first(m: f32[M][N], out: f32[M]) -> void {
+  for i in 0..M { out[i] = m[i, 0] }
+}
+""")
+        self.assertIn("(m)[(i)*8 + 0]", code)
+
+    def test_local_array_and_ternary(self):
+        code, _ = compile_src("""
+const N: usize = 4
+@export
+fn f(x: f32[N]) -> f32 {
+  let t: f32[N]
+  for i in 0..N { t[i] = x[i] > 0.0 ? x[i] : 0.0 }
+  return t[0]
+}
+""")
+        self.assertIn("float t[4] = {0};", code)
+
+    def test_array_copy(self):
+        code, _ = compile_src("""
+const N: usize = 4
+fn g(x: f32[N]) -> f32 {
+  let t: f32[N] = x
+  return t[0]
+}
+""")
+        self.assertIn("memcpy(t, x, sizeof(t));", code)
+
+    def test_shape_error(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("""
+const N: usize = 4
+fn f(a: f32[N]) -> f32 { return a[0] }
+fn g(a: f32[8]) -> f32 { return f(a) }
+""")
+
+    def test_end_to_end_gcc(self):
+        src = """
+const N: usize = 32
+@export
+fn dot(a: f32[N], b: f32[N]) -> f32 {
+  let acc: f32 = 0.0
+  for i in 0..N { acc += a[i] * b[i] }
+  return acc
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            xl = os.path.join(d, "k.xl")
+            c = os.path.join(d, "k.c")
+            with open(xl, "w") as f:
+                f.write(src)
+            code, _ = compile_src(src)
+            with open(c, "w") as f:
+                f.write(code)
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"), "-c", c, "-o", os.path.join(d, "k.o")],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+bench/build/
+tests/*.o
+tests/*.exe
+tests/smoke.c
+tests/smoke.json
+tests/spear.c
+
+__pycache__/
+*.pyc
+bench/_build*
