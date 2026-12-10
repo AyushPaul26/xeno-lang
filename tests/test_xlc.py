@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compiler tests for XL v0.1. Run: python xeno-lang/tests/test_xlc.py"""
+"""Compiler and runtime tests for XL v0.1. Run: python xeno-lang/tests/test_xlc.py"""
 import os
 import subprocess
 import sys
@@ -86,6 +86,16 @@ fn f(a: f32[N]) -> f32 { return a[0] }
 fn g(a: f32[8]) -> f32 { return f(a) }
 """)
 
+    def build_and_run_c(self, *sources, output):
+        build = subprocess.run(
+            ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-I", os.path.join(ROOT, "runtime"), *sources, "-o", output, "-lm"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run([output], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32
@@ -96,19 +106,38 @@ fn dot(a: f32[N], b: f32[N]) -> f32 {
   return acc
 }
 """
+        driver = r"""
+#include <stdio.h>
+
+float xl_dot(float *restrict a, float *restrict b);
+
+int main(void) {
+    float a[32], b[32];
+    for (int i = 0; i < 32; ++i) {
+        a[i] = i - 8;
+        b[i] = i % 5 - 2;
+    }
+    printf("%.9g\n", xl_dot(a, b));
+    return 0;
+}
+"""
+        code, _ = compile_src(src)
         with tempfile.TemporaryDirectory() as d:
-            xl = os.path.join(d, "k.xl")
-            c = os.path.join(d, "k.c")
-            with open(xl, "w") as f:
-                f.write(src)
-            code, _ = compile_src(src)
-            with open(c, "w") as f:
+            kernel = os.path.join(d, "kernel.c")
+            main = os.path.join(d, "driver.c")
+            with open(kernel, "w") as f:
                 f.write(code)
-            r = subprocess.run(
-                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                 "-I", os.path.join(ROOT, "runtime"), "-c", c, "-o", os.path.join(d, "k.o")],
-                capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(main, "w") as f:
+                f.write(driver)
+            result = self.build_and_run_c(kernel, main, output=os.path.join(d, "dot.exe"))
+        expected = sum((i - 8) * (i % 5 - 2) for i in range(32))
+        self.assertEqual(float(result), expected)
+
+    def test_native_runtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = self.build_and_run_c(os.path.join(HERE, "test_runtime.c"),
+                                          output=os.path.join(d, "runtime.exe"))
+        self.assertEqual(result.strip(), "runtime OK")
 
 
 if __name__ == "__main__":

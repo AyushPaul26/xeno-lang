@@ -14,7 +14,7 @@ This is **v0.1**: a real compiler, a real runtime, and a reproducible
 # compile a module
 python xeno-lang\xlc.py xeno-lang\tests\smoke.xl -o smoke.c --manifest smoke.json
 
-# compiler tests
+# compiler and native runtime tests (builds and runs C with gcc)
 python xeno-lang\tests\test_xlc.py
 
 # full 50-kernel benchmark (builds C -O2, C native and XL variants)
