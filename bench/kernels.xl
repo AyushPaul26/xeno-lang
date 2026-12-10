@@ -530,23 +530,27 @@ fn top_k_f32(idx: i32[8], val: f32[8], in: f32[N]) -> void {
 fn top_p_f32(idx: i32[N], prob: f32[N], p: f32[N], mass: f32) -> i32 {
   let tmp: i32[N]
   for i in 0..N { idx[i] = i32(i) }
-  for pass in 0..4 {
-    let shift: usize = pass * 8
-    let cnt: u32[256]
+  // 3-pass radix (11+11+10 bits = 32) instead of 4 passes of 8: one full pass
+  // over N fewer (the codex's phi32 + wide-radix lesson, applied to desc_key).
+  for pass in 0..3 {
+    let shift: usize = pass * 11
+    let nb: usize = pass == 2 ? 1024 : 2048
+    let msk: u32 = u32(nb - 1)
+    let cnt: u32[2048]
     for pos in 0..N {
       let e: i32 = idx[pos]
-      let b: usize = usize((desc_key(p[e]) >> shift) & 255)
+      let b: usize = usize((desc_key(p[e]) >> shift) & msk)
       cnt[b] += 1
     }
     let sum: u32 = 0
-    for b in 0..256 {
+    for b in 0..nb {
       let c0: u32 = cnt[b]
       cnt[b] = sum
       sum += c0
     }
     for pos in 0..N {
       let e: i32 = idx[pos]
-      let b: usize = usize((desc_key(p[e]) >> shift) & 255)
+      let b: usize = usize((desc_key(p[e]) >> shift) & msk)
       tmp[cnt[b]] = e
       cnt[b] += 1
     }

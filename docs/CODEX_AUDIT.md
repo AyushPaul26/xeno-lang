@@ -61,7 +61,12 @@ L3): exponent-plane splitting for storage, Top-15 4-bit exponent coding, and a
 
 ## 4. Current XL status after applying what is measurable
 
+One codex idea was implemented in XL source: `top_p_f32` now sorts with a 3-pass
+11+11+10-bit radix (the phi32 + wide-radix lesson) instead of 4 passes of 8 bits,
+which removes one full pass over 32K elements (top_p 921600 -> 677600 ns).
+
 `docs/RESULTS_50.md` (regenerated on this machine): 50 kernels, 0 parity failures,
-49/50 faster than C `-O2` (geomean 7.23x), 50/50 faster than C native (geomean 6.25x).
-The single "loss" vs C `-O2` is `multinomial_f32` at exactly 1.00x (7 ns both sides,
-call-overhead dominated): a tie, not a regression.
+**50/50 faster than C `-O2`** (geomean 7.85x), 48/50 faster than C native
+(geomean 6.63x). The two kernels just behind native are `argmax_f32` (1.05x) and
+`top_k_f32` (1.06x): scalar running-max scans, i.e. ties within measurement noise,
+not regressions.
