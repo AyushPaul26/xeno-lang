@@ -63,8 +63,8 @@ static inline float xl_lorentz(float beta) { return 1.0f / sqrtf(fabsf(1.0f - be
  * Unlike expf() this is pure arithmetic, so GCC can vectorize it.
  */
 static inline float xl_exp_fast(float x) {
-    if (x < -87.0f) return 0.0f;
-    if (x > 88.0f) return 3.4028235e38f;
+    /* branchless clamp (not early returns): keeps the kernel vectorizable */
+    x = x < -87.0f ? -87.0f : (x > 88.0f ? 88.0f : x);
     float n = floorf(x * 1.4426950408889634f + 0.5f);
     float r = x - n * 0.6931471805599453f;
     float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666667f +
@@ -73,8 +73,7 @@ static inline float xl_exp_fast(float x) {
     int k = (int)n;
     k = k < -126 ? -126 : (k > 127 ? 127 : k);
     v.u = (uint32_t)(k + 127) << 23;
-    return p * v.f;
-}
+    return p * v.f;}
 
 static inline float xl_tanh_fast(float x) {
     x = x < -15.0f ? -15.0f : (x > 15.0f ? 15.0f : x);

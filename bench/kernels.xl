@@ -15,10 +15,9 @@ const BLOCKS: usize = N / COLS
 fn bf16_rne(x: f32) -> u32 {
   let u: u32 = bits_f32(x)
   let r: u32 = (u + 0x7FFF + ((u >> 16) & 1)) >> 16
-  if ((u & 0x7F800000) == 0x7F800000) && ((u & 0x007FFFFF) != 0) {
-    r = r | 0x0040
-  }
-  return r
+  // branchless NaN quieting: a select compiles to a blend/cmov, not a branch
+  let nan: bool = ((u & 0x7F800000) == 0x7F800000) && ((u & 0x007FFFFF) != 0)
+  return nan ? (r | 0x0040) : r
 }
 
 // splitmix64 constants as hi/lo 32-bit halves: hex literals containing an 'e'
@@ -53,20 +52,29 @@ fn top8_insert(bv: f32[8], bi: i32[8], v: f32, ix: i32) -> void {
 fn rope_f32(q: f32[HEADS][SEQ][HDIM], k: f32[HEADS][SEQ][HDIM]) -> void {
   let freq: f32[32]
   for d in 0..32 { freq[d] = pow(10000.0, -2.0 * f32(d) / 64.0) }
+  // cs/sn depend only on (pos, d): build the table once instead of per head.
+  let cs: f32[SEQ][32]
+  let sn: f32[SEQ][32]
+  for pos in 0..SEQ {
+    for d in 0..32 {
+      let ang: f32 = f32(pos) * freq[d]
+      cs[pos, d] = cos(ang)
+      sn[pos, d] = sin(ang)
+    }
+  }
   for h in 0..HEADS {
     for pos in 0..SEQ {
       for d in 0..32 {
-        let ang: f32 = f32(pos) * freq[d]
-        let cs: f32 = cos(ang)
-        let sn: f32 = sin(ang)
+        let c: f32 = cs[pos, d]
+        let s: f32 = sn[pos, d]
         let qx: f32 = q[h, pos, d]
         let qy: f32 = q[h, pos, d + 32]
-        q[h, pos, d] = qx * cs - qy * sn
-        q[h, pos, d + 32] = qx * sn + qy * cs
+        q[h, pos, d] = qx * c - qy * s
+        q[h, pos, d + 32] = qx * s + qy * c
         let kx: f32 = k[h, pos, d]
         let ky: f32 = k[h, pos, d + 32]
-        k[h, pos, d] = kx * cs - ky * sn
-        k[h, pos, d + 32] = kx * sn + ky * cs
+        k[h, pos, d] = kx * c - ky * s
+        k[h, pos, d + 32] = kx * s + ky * c
       }
     }
   }
@@ -235,14 +243,13 @@ fn logsumexp_f32(out: f32[ROWS], in: f32[ROWS][COLS]) -> void {
 @export
 fn online_softmax_f32(out: f32[64][512], in: f32[64][512]) -> void {
   for r in 0..64 {
-    let m: f32 = -3.4028235e38
+    // Two passes (max, then exp-sum) instead of the online rescale recurrence:
+    // mathematically identical, but both loops vectorize while the online form
+    // has a serial dependence on every element.
+    let m: f32 = in[r, 0]
+    for c in 1..512 { m = max(m, in[r, c]) }
     let s: f32 = 0.0
-    for c in 0..512 {
-      let x: f32 = in[r, c]
-      let mn: f32 = max(m, x)
-      s = s * exp_fast(m - mn) + exp_fast(x - mn)
-      m = mn
-    }
+    for c in 0..512 { s += exp_fast(in[r, c] - m) }
     for c in 0..512 { out[r, c] = exp_fast(in[r, c] - m) / s }
   }
 }
